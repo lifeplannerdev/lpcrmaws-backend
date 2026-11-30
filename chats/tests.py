@@ -193,3 +193,46 @@ class ChatReplyToMessageTests(APITestCase):
         )
         self.assertEqual(res_empty.status_code, status.HTTP_201_CREATED)
         self.assertIsNone(res_empty.json()["reply_to"])
+
+
+class ChatUnreadCountTests(APITestCase):
+    def setUp(self):
+        self.alice = User.objects.create_user(username="alice_unread", password="Password123!")
+        self.bob = User.objects.create_user(username="bob_unread", password="Password123!")
+        self.charlie = User.objects.create_user(username="charlie_unread", password="Password123!")
+
+        self.conv_ab = Conversation.objects.create(type="DIRECT", created_by=self.alice)
+        self.conv_ab.participants.add(self.alice, self.bob)
+
+        self.conv_ac = Conversation.objects.create(type="DIRECT", created_by=self.alice)
+        self.conv_ac.participants.add(self.alice, self.charlie)
+
+    def test_conversation_list_returns_accurate_unread_count_and_clears_on_read(self):
+        # Bob sends 2 messages to Alice; Alice sends 1 message to Bob
+        Message.objects.create(conversation=self.conv_ab, sender=self.bob, text="Hi Alice 1")
+        Message.objects.create(conversation=self.conv_ab, sender=self.bob, text="Hi Alice 2")
+        Message.objects.create(conversation=self.conv_ab, sender=self.alice, text="My own msg")
+        # Charlie sends 1 message to Alice
+        Message.objects.create(conversation=self.conv_ac, sender=self.charlie, text="Hey Alice")
+
+        self.client.force_authenticate(user=self.alice)
+        res = self.client.get(reverse("conversation-list"))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        by_id = {c["id"]: c for c in res.json()}
+        self.assertEqual(by_id[self.conv_ab.id]["unread_count"], 2)
+        self.assertEqual(by_id[self.conv_ac.id]["unread_count"], 1)
+
+        # Mark conv_ab as read
+        with patch("chats.views.notify_messages_read") as mock_read:
+            read_res = self.client.post(
+                reverse("message-read"),
+                {"conversation_id": self.conv_ab.id},
+                format="json",
+            )
+            self.assertEqual(read_res.status_code, status.HTTP_200_OK)
+            mock_read.assert_called_once()
+
+        res_after = self.client.get(reverse("conversation-list"))
+        by_id_after = {c["id"]: c for c in res_after.json()}
+        self.assertEqual(by_id_after[self.conv_ab.id]["unread_count"], 0)
+        self.assertEqual(by_id_after[self.conv_ac.id]["unread_count"], 1)

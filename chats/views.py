@@ -5,7 +5,8 @@ from rest_framework import status
 
 from django.shortcuts import get_object_or_404
 from django.contrib.auth import get_user_model
-from django.db.models import Prefetch
+from django.db.models import Prefetch, Count, Q, Max
+from django.db.models.functions import Coalesce
 
 from .models import Conversation, Message
 from .serializers import ConversationSerializer, MessageSerializer
@@ -21,15 +22,29 @@ class ConversationListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        qs = Conversation.objects.filter(
-            participants=request.user
-        ).prefetch_related(
-            "participants",
-            Prefetch(
-                "messages",
-                queryset=Message.objects.select_related("sender", "reply_to", "reply_to__sender").order_by("-created_at"),
-            ),
-        ).order_by("-created_at")
+        qs = (
+            Conversation.objects.filter(participants=request.user)
+            .annotate(
+                unread_count=Count(
+                    "messages",
+                    filter=Q(messages__isnull=False)
+                    & ~Q(messages__sender=request.user)
+                    & ~Q(messages__read_by=request.user),
+                    distinct=True,
+                ),
+                last_activity=Coalesce(Max("messages__created_at"), "created_at"),
+            )
+            .prefetch_related(
+                "participants",
+                Prefetch(
+                    "messages",
+                    queryset=Message.objects.select_related(
+                        "sender", "reply_to", "reply_to__sender"
+                    ).order_by("-created_at"),
+                ),
+            )
+            .order_by("-last_activity")
+        )
 
         serializer = ConversationSerializer(qs, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
