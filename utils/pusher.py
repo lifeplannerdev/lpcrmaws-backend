@@ -418,6 +418,26 @@ def notify_new_conversation(user_id, conversation_id, conversation_type, name=No
     )
 
 
+def notify_group_updated(conversation_id, conversation_data, participant_ids, removed_user_ids=None):
+    payload = {
+        "conversation_id": conversation_id,
+        "conversation": conversation_data,
+        "removed_user_ids": removed_user_ids or [],
+    }
+    trigger_pusher.delay(
+        channel=f"private-chat-{conversation_id}",
+        event="group-updated",
+        data=payload,
+    )
+    all_user_ids = set(participant_ids) | set(removed_user_ids or [])
+    for uid in all_user_ids:
+        trigger_pusher.delay(
+            channel=f"private-user-{uid}",
+            event="chat.group_updated",
+            data=payload,
+        )
+
+
 # ── Reminder helpers ──────────────────────────────────
 
 def notify_reminder_assigned(reminder, assigned_by):

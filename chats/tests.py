@@ -236,3 +236,33 @@ class ChatUnreadCountTests(APITestCase):
         by_id_after = {c["id"]: c for c in res_after.json()}
         self.assertEqual(by_id_after[self.conv_ab.id]["unread_count"], 0)
         self.assertEqual(by_id_after[self.conv_ac.id]["unread_count"], 1)
+
+
+class GroupUpdateTests(APITestCase):
+    def setUp(self):
+        self.alice = User.objects.create_user(username="alice_grp", password="Password123!")
+        self.bob = User.objects.create_user(username="bob_grp", password="Password123!")
+        self.charlie = User.objects.create_user(username="charlie_grp", password="Password123!")
+        self.group = Conversation.objects.create(type="GROUP", name="Old Name", created_by=self.alice)
+        self.group.participants.add(self.alice, self.bob)
+
+    @patch("chats.views.notify_group_updated")
+    @patch("chats.views.notify_new_conversation")
+    def test_update_group_name_and_members(self, mock_new_conv, mock_group_updated):
+        self.client.force_authenticate(user=self.bob)
+        res = self.client.patch(
+            reverse("update-group", args=[self.group.id]),
+            {
+                "name": "Media Team Updated",
+                "add_user_ids": [self.charlie.id],
+                "remove_user_ids": [self.bob.id],
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        data = res.json()
+        self.assertEqual(data["name"], "Media Team Updated")
+        participant_ids = {p["id"] for p in data["participants"]}
+        self.assertEqual(participant_ids, {self.alice.id, self.charlie.id})
+        mock_new_conv.assert_called_once_with(self.charlie.id, self.group.id, "GROUP", name="Media Team Updated")
+        mock_group_updated.assert_called_once()

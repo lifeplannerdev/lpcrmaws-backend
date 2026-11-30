@@ -12,7 +12,7 @@ from .models import Conversation, Message
 from .serializers import ConversationSerializer, MessageSerializer
 from utils.pusher import pusher_client
 from utils import notify_new_message, notify_new_conversation
-from utils.pusher import notify_messages_delivered, notify_messages_read
+from utils.pusher import notify_messages_delivered, notify_messages_read, notify_group_updated
 
 User = get_user_model()
 
@@ -291,6 +291,89 @@ class CreateGroupConversationView(APIView):
             {"conversation_id": conversation.id},
             status=status.HTTP_201_CREATED
         )
+
+
+#  Update Group Conversation (name & members)
+class UpdateGroupConversationView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, conversation_id):
+        conversation = get_object_or_404(
+            Conversation,
+            id=conversation_id,
+            type="GROUP",
+            participants=request.user,
+        )
+
+        name = request.data.get("name")
+        add_user_ids = request.data.get("add_user_ids")
+        remove_user_ids = request.data.get("remove_user_ids")
+        user_ids = request.data.get("user_ids")
+
+        if name is not None:
+            cleaned_name = str(name).strip()
+            if not cleaned_name:
+                return Response(
+                    {"error": "Group name cannot be empty"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            conversation.name = cleaned_name
+            conversation.save(update_fields=["name"])
+
+        newly_added_ids = []
+        actually_removed_ids = []
+
+        if user_ids is not None:
+            target_users = list(User.objects.filter(id__in=user_ids, is_active=True))
+            existing_ids = set(conversation.participants.values_list("id", flat=True))
+            target_ids = {u.id for u in target_users}
+            if not target_ids:
+                return Response(
+                    {"error": "Group must have at least one member"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            newly_added_ids = list(target_ids - existing_ids)
+            actually_removed_ids = list(existing_ids - target_ids)
+            conversation.participants.set(target_users)
+        else:
+            if add_user_ids:
+                users_to_add = list(User.objects.filter(id__in=add_user_ids, is_active=True))
+                existing_ids = set(conversation.participants.values_list("id", flat=True))
+                newly_added_ids = [u.id for u in users_to_add if u.id not in existing_ids]
+                if users_to_add:
+                    conversation.participants.add(*users_to_add)
+
+            if remove_user_ids:
+                existing_ids = set(conversation.participants.values_list("id", flat=True))
+                to_remove = [uid for uid in remove_user_ids if uid in existing_ids]
+                if to_remove:
+                    if len(existing_ids - set(to_remove)) == 0:
+                        return Response(
+                            {"error": "Group must have at least one member"},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    conversation.participants.remove(*to_remove)
+                    actually_removed_ids = to_remove
+
+        # Re-fetch for clean serialization
+        conversation = (
+            Conversation.objects.prefetch_related("participants")
+            .get(id=conversation.id)
+        )
+        serialized = ConversationSerializer(conversation, context={"request": request}).data
+
+        for uid in newly_added_ids:
+            notify_new_conversation(uid, conversation.id, "GROUP", name=conversation.name)
+
+        participant_ids = list(conversation.participants.values_list("id", flat=True))
+        notify_group_updated(
+            conversation.id,
+            serialized,
+            participant_ids,
+            removed_user_ids=actually_removed_ids,
+        )
+
+        return Response(serialized, status=status.HTTP_200_OK)
 
 
 #  Employee List

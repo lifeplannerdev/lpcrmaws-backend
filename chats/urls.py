@@ -6,6 +6,7 @@ from .views import (
     DeleteMessageView,
     CreateDirectConversationView,
     CreateGroupConversationView,
+    UpdateGroupConversationView,
     EmployeeListView,
     PusherAuthView,
     MessageDeliveredView,
@@ -22,5 +23,6 @@ urlpatterns = [
     path("read/", MessageReadView.as_view(), name="message-read"),
     path("create-direct/", CreateDirectConversationView.as_view(), name="create-direct"),
     path("create-group/", CreateGroupConversationView.as_view(), name="create-group"),
+    path("conversations/<int:conversation_id>/update/", UpdateGroupConversationView.as_view(), name="update-group"),
     path("pusher/auth/", PusherAuthView.as_view()),
 ]
