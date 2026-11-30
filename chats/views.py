@@ -1,3 +1,6 @@
+import json
+import re
+
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -12,9 +15,50 @@ from .models import Conversation, Message
 from .serializers import ConversationSerializer, MessageSerializer
 from utils.pusher import pusher_client
 from utils import notify_new_message, notify_new_conversation
-from utils.pusher import notify_messages_delivered, notify_messages_read, notify_group_updated
+from utils.pusher import (
+    notify_messages_delivered,
+    notify_messages_read,
+    notify_group_updated,
+    notify_chat_mentions,
+)
 
 User = get_user_model()
+
+
+def _parse_mention_ids(data):
+    """Extract integer user IDs from request.data['mentions'] (JSON array, list, or CSV)."""
+    raw_values = data.getlist("mentions") if hasattr(data, "getlist") else data.get("mentions")
+    if not raw_values:
+        return set()
+    if not isinstance(raw_values, (list, tuple)):
+        raw_values = [raw_values]
+
+    ids = set()
+    for val in raw_values:
+        if isinstance(val, int):
+            ids.add(val)
+            continue
+        if isinstance(val, str):
+            stripped = val.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            if str(item).isdigit():
+                                ids.add(int(item))
+                        continue
+                except (ValueError, TypeError):
+                    pass
+            for part in stripped.split(","):
+                part = part.strip()
+                if part.isdigit():
+                    ids.add(int(part))
+        elif str(val).isdigit():
+            ids.add(int(val))
+    return ids
 
 
 #  Conversation List
@@ -32,6 +76,13 @@ class ConversationListView(APIView):
                     & ~Q(messages__read_by=request.user),
                     distinct=True,
                 ),
+                unread_mention_count=Count(
+                    "messages",
+                    filter=Q(messages__mentions=request.user)
+                    & ~Q(messages__sender=request.user)
+                    & ~Q(messages__read_by=request.user),
+                    distinct=True,
+                ),
                 last_activity=Coalesce(Max("messages__created_at"), "created_at"),
             )
             .prefetch_related(
@@ -40,7 +91,7 @@ class ConversationListView(APIView):
                     "messages",
                     queryset=Message.objects.select_related(
                         "sender", "reply_to", "reply_to__sender"
-                    ).order_by("-created_at"),
+                    ).prefetch_related("mentions").order_by("-created_at"),
                 ),
             )
             .order_by("-last_activity")
@@ -66,7 +117,7 @@ class MessageListView(APIView):
         ).select_related(
             "sender", "reply_to", "reply_to__sender"
         ).prefetch_related(
-            "sender__db_roles", "reply_to__sender__db_roles", "delivered_to", "read_by"
+            "sender__db_roles", "reply_to__sender__db_roles", "mentions", "mentions__db_roles", "delivered_to", "read_by"
         ).order_by("created_at")
 
         serializer = MessageSerializer(messages, many=True, context={'request': request})
@@ -130,17 +181,33 @@ class SendMessageView(APIView):
             client_id=client_id
         )
 
-        # Re-fetch with sender and reply_to relations to avoid N+1
+        # Resolve @mentions from explicit `mentions` IDs and `@username` tokens in text
+        mentioned_ids = _parse_mention_ids(request.data)
+        text_usernames = set(
+            u.lower() for u in re.findall(r"(?:^|\s)@([A-Za-z0-9_.-]+)", text)
+        ) if text else set()
+
+        participants = list(conversation.participants.exclude(id=request.user.id))
+        mentioned_users = [
+            p for p in participants
+            if p.id in mentioned_ids or (p.username and p.username.lower() in text_usernames)
+        ]
+        if mentioned_users:
+            message.mentions.set(mentioned_users)
+
+        # Re-fetch with sender, reply_to, and mentions relations to avoid N+1
         message = Message.objects.select_related(
             "sender", "reply_to", "reply_to__sender"
         ).prefetch_related(
-            "sender__db_roles", "reply_to__sender__db_roles", "delivered_to", "read_by"
+            "sender__db_roles", "reply_to__sender__db_roles", "mentions", "mentions__db_roles", "delivered_to", "read_by"
         ).get(id=message.id)
 
         serialized_message = MessageSerializer(message, context={'request': request}).data
 
         # 🔔 Notify all participants via Pusher
         notify_new_message(conversation.id, serialized_message)
+        if mentioned_users:
+            notify_chat_mentions(conversation, message, mentioned_users)
 
         return Response(serialized_message, status=status.HTTP_201_CREATED)
 

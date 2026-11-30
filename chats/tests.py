@@ -266,3 +266,87 @@ class GroupUpdateTests(APITestCase):
         self.assertEqual(participant_ids, {self.alice.id, self.charlie.id})
         mock_new_conv.assert_called_once_with(self.charlie.id, self.group.id, "GROUP", name="Media Team Updated")
         mock_group_updated.assert_called_once()
+
+
+class ChatMentionTests(APITestCase):
+    def setUp(self):
+        self.alice = User.objects.create_user(
+            username="alice_m", password="Password123!", first_name="Alice", last_name="One"
+        )
+        self.bob = User.objects.create_user(
+            username="bob_m", password="Password123!", first_name="Bob", last_name="Two"
+        )
+        self.outsider = User.objects.create_user(
+            username="outsider_m", password="Password123!"
+        )
+        self.group = Conversation.objects.create(type="GROUP", name="Media Team", created_by=self.alice)
+        self.group.participants.add(self.alice, self.bob)
+
+    @patch("chats.views.notify_chat_mentions")
+    @patch("chats.views.notify_new_message")
+    def test_send_message_with_explicit_mentions_filters_to_participants(self, mock_new_msg, mock_mentions):
+        self.client.force_authenticate(user=self.alice)
+        res = self.client.post(
+            reverse("send-message"),
+            {
+                "conversation_id": self.group.id,
+                "text": "Hey @bob_m please check this",
+                "mentions": f"[{self.bob.id}, {self.alice.id}, {self.outsider.id}]",
+            },
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        data = res.json()
+        mention_ids = [m["id"] for m in data["mentions"]]
+        self.assertEqual(mention_ids, [self.bob.id])
+        mock_new_msg.assert_called_once()
+        mock_mentions.assert_called_once()
+        _, _, notified_users = mock_mentions.call_args[0]
+        self.assertEqual([u.id for u in notified_users], [self.bob.id])
+
+    @patch("chats.views.notify_chat_mentions")
+    @patch("chats.views.notify_new_message")
+    def test_send_message_parses_at_username_from_text(self, _mock_new_msg, mock_mentions):
+        self.client.force_authenticate(user=self.alice)
+        res = self.client.post(
+            reverse("send-message"),
+            {
+                "conversation_id": self.group.id,
+                "text": "Ping @BOB_M and @outsider_m",
+            },
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        data = res.json()
+        self.assertEqual([m["id"] for m in data["mentions"]], [self.bob.id])
+        mock_mentions.assert_called_once()
+
+    @patch("chats.views.notify_chat_mentions")
+    @patch("chats.views.notify_new_message")
+    def test_unread_mention_count_in_conversation_list(self, _mock_new_msg, _mock_mentions):
+        self.client.force_authenticate(user=self.alice)
+        self.client.post(
+            reverse("send-message"),
+            {"conversation_id": self.group.id, "text": "Hello @bob_m"},
+        )
+        self.client.post(
+            reverse("send-message"),
+            {"conversation_id": self.group.id, "text": "Another message without mention"},
+        )
+
+        self.client.force_authenticate(user=self.bob)
+        res = self.client.get(reverse("conversation-list"))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        conv_data = res.json()[0]
+        self.assertEqual(conv_data["unread_count"], 2)
+        self.assertEqual(conv_data["unread_mention_count"], 1)
+
+        with patch("chats.views.notify_messages_read"):
+            self.client.post(
+                reverse("message-read"),
+                {"conversation_id": self.group.id},
+                format="json",
+            )
+
+        res_after = self.client.get(reverse("conversation-list"))
+        conv_after = res_after.json()[0]
+        self.assertEqual(conv_after["unread_count"], 0)
+        self.assertEqual(conv_after["unread_mention_count"], 0)
