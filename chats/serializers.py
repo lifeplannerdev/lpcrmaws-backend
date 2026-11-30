@@ -54,10 +54,19 @@ class MessageSerializer(serializers.ModelSerializer):
 class ConversationSerializer(serializers.ModelSerializer):
     participants = UserSerializer(many=True, read_only=True)
     last_message = serializers.SerializerMethodField()
+    unread_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Conversation
-        fields = ["id", "type", "name", "participants", "last_message", "created_by"]
+        fields = ["id", "type", "name", "participants", "last_message", "unread_count", "created_by"]
+
+    def get_unread_count(self, obj):
+        if hasattr(obj, "unread_count"):
+            return obj.unread_count
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return 0
+        return obj.messages.exclude(sender=request.user).exclude(read_by=request.user).count()
 
     def get_last_message(self, obj):
         # Uses prefetched messages — no extra DB query

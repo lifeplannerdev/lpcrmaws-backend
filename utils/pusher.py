@@ -382,10 +382,16 @@ def notify_messages_delivered(conversation_id, user_id, message_ids):
     )
 
 def notify_messages_read(conversation_id, user_id, message_ids):
+    data = {"conversation_id": conversation_id, "user_id": user_id, "message_ids": message_ids}
     trigger_pusher.delay(
         channel=f"private-chat-{conversation_id}",
         event="messages-read",
-        data={"conversation_id": conversation_id, "user_id": user_id, "message_ids": message_ids}
+        data=data
+    )
+    trigger_pusher.delay(
+        channel=f"private-user-{user_id}",
+        event="chat.messages_read",
+        data=data
     )
 
 def notify_new_conversation(user_id, conversation_id, conversation_type, name=None):
