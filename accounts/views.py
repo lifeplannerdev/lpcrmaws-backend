@@ -386,9 +386,15 @@ class StaffAssetTimelineView(generics.ListAPIView):
 class EmployeeListAPI(APIView):
     def get(self, request):
         source_filter = request.query_params.get('source_filter') == 'true'
+        md_role_q = (
+            Q(db_roles__name__iexact='managing_director') |
+            Q(db_roles__name__iexact='managing director') |
+            Q(db_roles__name__iexact='md')
+        )
         if source_filter:
             qs = User.objects.filter(
-                Q(db_roles__name__in=['MANAGING_DIRECTOR', 'DOCUMENTATION', 'OPERATION']) |
+                md_role_q |
+                Q(db_roles__name__in=['DOCUMENTATION', 'OPERATION']) |
                 Q(team__iexact='Sales'),
                 is_active=True
             ).distinct()
@@ -422,15 +428,53 @@ class EmployeeListAPI(APIView):
                     raise PermissionDenied(f"You do not have permission to access {requested_company} data.")
                 employees = qs.filter(company=requested_company)
         else:
-            employees = qs.filter(company=request.user.company)
+            if source_filter:
+                employees = qs.filter(Q(company=request.user.company) | md_role_q).distinct()
+            else:
+                employees = qs.filter(company=request.user.company)
 
         data = []
         for emp in employees:
-            data.append({
-                "id": emp.id,
-                "name": emp.get_full_name() or emp.username,  
-                "role": ", ".join(emp.db_roles.values_list('name', flat=True))
-            })
+            role_names = list(emp.db_roles.values_list('name', flat=True))
+            role_str = ", ".join(role_names)
+            full_name = (emp.get_full_name() or emp.username or '').strip()
+
+            if source_filter:
+                is_md = any(
+                    r.strip().lower() in {'managing_director', 'managing director', 'md'}
+                    for r in role_names
+                )
+                is_sujin = 'sujin' in full_name.lower() or 'sujin' in (emp.username or '').lower()
+                if is_md and is_sujin:
+                    data.append({
+                        "id": emp.id,
+                        "name": "Sujin C. Cherian Referral",
+                        "role": role_str,
+                        "source_type": "referral",
+                        "option_key": f"{emp.id}:referral",
+                    })
+                    data.append({
+                        "id": emp.id,
+                        "name": "Sujin C. Cherian Admission",
+                        "role": role_str,
+                        "source_type": "admission",
+                        "option_key": f"{emp.id}:admission",
+                    })
+                    continue
+
+                data.append({
+                    "id": emp.id,
+                    "name": full_name,
+                    "role": role_str,
+                    "source_type": None,
+                    "option_key": str(emp.id),
+                })
+            else:
+                data.append({
+                    "id": emp.id,
+                    "name": full_name,
+                    "role": role_str,
+                })
 
         return Response(data)
 
