@@ -586,8 +586,22 @@ class ProcessingFeePaymentSerializer(serializers.ModelSerializer):
 
 class ProcessingStudentSerializer(serializers.ModelSerializer):
     assigned_to_name = serializers.CharField(source='assigned_to.get_full_name', read_only=True)
-    source_name = serializers.CharField(source='source.get_full_name', read_only=True)
+    source_name = serializers.SerializerMethodField()
     fee_payments = ProcessingFeePaymentSerializer(many=True, read_only=True)
+
+    def get_source_name(self, obj):
+        if not obj.source:
+            return None
+        base_name = (obj.source.get_full_name() or obj.source.username or '').strip()
+        if obj.source_type == 'referral':
+            if 'sujin' in base_name.lower() or 'sujin' in (obj.source.username or '').lower():
+                return 'Sujin C. Cherian Referral'
+            return f'{base_name} Referral'
+        if obj.source_type == 'admission':
+            if 'sujin' in base_name.lower() or 'sujin' in (obj.source.username or '').lower():
+                return 'Sujin C. Cherian Admission'
+            return f'{base_name} Admission'
+        return base_name
     
     class Meta:
         model = ProcessingStudent
