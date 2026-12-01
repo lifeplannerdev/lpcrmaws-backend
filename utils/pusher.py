@@ -348,6 +348,9 @@ def notify_new_message(conversation_id, message_data):
         msg_text = message_data.get('text') or 'Sent an attachment'
 
         recipient_ids = [u.id for u in conversation.participants.all() if u.id != sender_id]
+        mentioned_ids = {
+            m.get("id") for m in (message_data.get("mentions") or []) if isinstance(m, dict) and m.get("id")
+        }
 
         for user_id in recipient_ids:
             trigger_pusher.delay(
@@ -356,16 +359,52 @@ def notify_new_message(conversation_id, message_data):
                 data=payload
             )
 
-        if recipient_ids:
+        push_recipient_ids = [uid for uid in recipient_ids if uid not in mentioned_ids]
+        if push_recipient_ids:
             chat_title = conversation.name if conversation.type == 'GROUP' else sender_name
             send_expo_push_notification.delay(
-                user_ids=recipient_ids,
+                user_ids=push_recipient_ids,
                 title=f"Message from {chat_title}",
                 body=msg_text,
                 data={"type": "chat", "id": conversation_id}
             )
     except Exception as e:
         print(f"[Pusher] Error notifying participants: {e}")
+
+
+def notify_chat_mentions(conversation, message, mentioned_users):
+    if not mentioned_users:
+        return
+    sender_name = (message.sender.get_full_name() or "").strip() or message.sender.username
+    raw_preview = (message.text or "Sent an attachment").strip()
+    preview = raw_preview[:100] + ("…" if len(raw_preview) > 100 else "")
+    is_group = conversation.type == "GROUP" and bool(conversation.name)
+    chat_label = conversation.name if is_group else "direct chat"
+    notif_msg = f'{sender_name} mentioned you in {chat_label}: "{preview}"'
+    push_title = f"{sender_name} mentioned you in {conversation.name}" if is_group else f"{sender_name} mentioned you"
+
+    for mentioned_user in mentioned_users:
+        save_notification.delay(
+            user_id=mentioned_user.id,
+            type="chat",
+            message=notif_msg,
+            by=sender_name,
+            related_id=conversation.id,
+            title=push_title,
+        )
+        trigger_pusher.delay(
+            channel=f"private-user-{mentioned_user.id}",
+            event="chat.mentioned",
+            data={
+                "conversation_id": conversation.id,
+                "message_id": message.id,
+                "sender_id": message.sender_id,
+                "sender_name": sender_name,
+                "conversation_name": conversation.name,
+                "conversation_type": conversation.type,
+                "message": notif_msg,
+            },
+        )
 
 def notify_message_deleted(conversation_id, message_id):
     trigger_pusher.delay(

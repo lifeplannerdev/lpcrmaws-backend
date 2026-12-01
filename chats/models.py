@@ -41,6 +41,7 @@ class Message(models.Model):
     client_id = models.CharField(max_length=255, blank=True, null=True)
     delivered_to = models.ManyToManyField(User, related_name="delivered_messages", blank=True)
     read_by = models.ManyToManyField(User, related_name="read_messages", blank=True)
+    mentions = models.ManyToManyField(User, related_name="mentioned_in_messages", blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
 

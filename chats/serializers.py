@@ -7,10 +7,15 @@ User = get_user_model()
 
 class UserSerializer(serializers.ModelSerializer):
     role = serializers.SerializerMethodField()
+    full_name = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ["id", "username", "role", "is_active"]
+        fields = ["id", "username", "full_name", "role", "is_active"]
+
+    def get_full_name(self, obj):
+        full = (obj.get_full_name() or "").strip()
+        return full or obj.username
 
     def get_role(self, obj):
         first_role = obj.db_roles.first()
@@ -42,10 +47,11 @@ class MessageSerializer(serializers.ModelSerializer):
     sender = UserSerializer()
     file = serializers.SerializerMethodField()
     reply_to = ReplyToMessageSerializer(read_only=True)
+    mentions = UserSerializer(many=True, read_only=True)
 
     class Meta:
         model = Message
-        fields = ["id", "client_id", "sender", "text", "file", "reply_to", "delivered_to", "read_by", "created_at"]
+        fields = ["id", "client_id", "sender", "text", "file", "reply_to", "mentions", "delivered_to", "read_by", "created_at"]
 
     def get_file(self, obj):
         return _get_message_file_url(obj, self.context)
@@ -55,10 +61,11 @@ class ConversationSerializer(serializers.ModelSerializer):
     participants = UserSerializer(many=True, read_only=True)
     last_message = serializers.SerializerMethodField()
     unread_count = serializers.SerializerMethodField()
+    unread_mention_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Conversation
-        fields = ["id", "type", "name", "participants", "last_message", "unread_count", "created_by"]
+        fields = ["id", "type", "name", "participants", "last_message", "unread_count", "unread_mention_count", "created_by"]
 
     def get_unread_count(self, obj):
         if hasattr(obj, "unread_count"):
@@ -67,6 +74,19 @@ class ConversationSerializer(serializers.ModelSerializer):
         if not request or not request.user.is_authenticated:
             return 0
         return obj.messages.exclude(sender=request.user).exclude(read_by=request.user).count()
+
+    def get_unread_mention_count(self, obj):
+        if hasattr(obj, "unread_mention_count"):
+            return obj.unread_mention_count
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return 0
+        return (
+            obj.messages.filter(mentions=request.user)
+            .exclude(sender=request.user)
+            .exclude(read_by=request.user)
+            .count()
+        )
 
     def get_last_message(self, obj):
         # Uses prefetched messages — no extra DB query
