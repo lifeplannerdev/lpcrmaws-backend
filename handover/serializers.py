@@ -6,7 +6,7 @@ from rest_framework import serializers
 from accounts.permissions import has_dynamic_permission
 from credentials.models import Credential
 
-from .models import HandoverCase, HandoverCaseItem, HandoverItem
+from .models import HandoverAuditLog, HandoverCase, HandoverCaseItem, HandoverItem
 from .permissions import all_companies
 
 User = get_user_model()
@@ -182,3 +182,19 @@ class ResolveRowSerializer(serializers.Serializer):
 
 class CloseCaseSerializer(serializers.Serializer):
     confirm_deactivate = serializers.BooleanField(required=False, default=False)
+
+
+class RevealSerializer(serializers.Serializer):
+    case = serializers.IntegerField(min_value=1)
+
+
+class HandoverAuditLogSerializer(serializers.ModelSerializer):
+    user_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = HandoverAuditLog
+        fields = ['id', 'action', 'user', 'user_name', 'case', 'item', 'ip', 'created_at']
+        read_only_fields = fields
+
+    def get_user_name(self, obj):
+        return _name(obj.user)

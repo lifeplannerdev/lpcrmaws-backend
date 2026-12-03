@@ -71,3 +71,8 @@ class HandoverAccess(BasePermission):
 class HandoverManage(BasePermission):
     def has_permission(self, request, view):
         return can_manage(request.user)
+
+
+class HandoverViewAll(BasePermission):
+    def has_permission(self, request, view):
+        return _is_authenticated(request.user) and can_view_all(request.user)

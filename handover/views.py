@@ -1,3 +1,6 @@
+import re
+
+from cryptography.fernet import InvalidToken
 from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import mixins, serializers, status, viewsets
@@ -8,11 +11,21 @@ from rest_framework.response import Response
 
 from . import services
 from .models import HandoverAuditLog, HandoverCase, HandoverCaseItem
-from .permissions import HandoverAccess, HandoverManage, can_manage, visible_cases, visible_items
-from .serializers import (
-    CloseCaseSerializer, HandoverCaseSerializer, HandoverItemSerializer, OpenCaseSerializer, ResolveRowSerializer,
-    SuccessorSerializer,
+from .permissions import (
+    HandoverAccess, HandoverManage, HandoverViewAll, all_companies, can_manage, can_reveal, visible_cases, visible_items,
 )
+from .serializers import (
+    CloseCaseSerializer, HandoverAuditLogSerializer, HandoverCaseSerializer, HandoverItemSerializer,
+    OpenCaseSerializer, ResolveRowSerializer, RevealSerializer, SuccessorSerializer,
+)
+
+NOT_ALLOWED = 'Not allowed.'
+REVEALABLE_STATUSES = ('IN_PROGRESS', 'AWAITING_SIGNOFF')
+
+
+def _reachable_cases(user):
+    """Cases the user can see, plus any case that names them as successor (who may hold no handover permission)."""
+    return HandoverCase.objects.filter(Q(pk__in=visible_cases(user)) | Q(successor=user))
 
 
 class HandoverItemViewSet(
@@ -25,6 +38,8 @@ class HandoverItemViewSet(
     def get_permissions(self):
         if self.action in ('create', 'partial_update'):
             return [HandoverManage()]
+        if self.action == 'reveal':
+            return [IsAuthenticated()]  # scope (404) is checked before every permission (403)
         return [HandoverAccess()]
 
     def get_queryset(self):
@@ -36,6 +51,35 @@ class HandoverItemViewSet(
             if params.get(name):
                 queryset = queryset.filter(**{name: params[name]})
         return queryset.order_by('-created_at', '-id')
+
+    @action(detail=True, methods=['post'])
+    def reveal(self, request, pk=None):
+        user = request.user
+        item = self.get_object()
+        case_id = RevealSerializer(data=request.data)
+        case_id.is_valid(raise_exception=True)
+        case = get_object_or_404(_reachable_cases(user), pk=case_id.validated_data['case'])
+        # One generic 403 for every denial so the response does not say which condition failed.
+        if not (
+            can_reveal(user)
+            and case.status in REVEALABLE_STATUSES
+            and (user.is_superuser or user.pk in (case.opened_by_id, case.successor_id))
+            and item.credential_id is not None
+            and case.rows.filter(item=item).exists()
+        ):
+            raise PermissionDenied(NOT_ALLOWED)
+        try:
+            password = item.credential.get_password()
+        except (InvalidToken, ValueError):
+            return Response({'detail': 'Credential cannot be decrypted.'}, status=status.HTTP_409_CONFLICT)
+        # The audit row is written first: if it fails the request fails and the password is never returned.
+        HandoverAuditLog.objects.create(
+            user=user, action='REVEAL_SECRET', case=case, item=item, ip=request.META.get('REMOTE_ADDR'),
+        )
+        response = Response({'password': password})
+        response['Cache-Control'] = 'no-store'
+        response['Pragma'] = 'no-cache'
+        return response
 
 
 def _with_rows(queryset):
@@ -61,7 +105,7 @@ class HandoverCaseViewSet(
         user = self.request.user
         queryset = visible_cases(user)
         if self.action == 'signoff':
-            queryset = HandoverCase.objects.filter(Q(pk__in=queryset) | Q(successor=user))
+            queryset = _reachable_cases(user)
         return _with_rows(queryset).order_by('-opened_at', '-id')
 
     def handle_exception(self, exc):
@@ -133,3 +177,28 @@ class HandoverCaseViewSet(
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
         return self._case_response(services.cancel_case(request.user, self._managed_case()))
+
+
+class HandoverAuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+    serializer_class = HandoverAuditLogSerializer
+    permission_classes = [HandoverViewAll]
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = HandoverAuditLog.objects.select_related('user')
+        if not all_companies(user):
+            # Rows whose case and item are both gone have no company and are all-companies only.
+            queryset = queryset.filter(Q(case__company=user.company) | Q(item__company=user.company))
+        params = self.request.query_params
+        for name in ('case', 'item'):
+            value = params.get(name)
+            if value:
+                if not re.fullmatch(r'[0-9]+', value):
+                    raise serializers.ValidationError({name: 'Must be an integer id.'})
+                queryset = queryset.filter(**{f'{name}_id': value})
+        action_filter = params.get('action')
+        if action_filter:
+            if action_filter not in dict(HandoverAuditLog.ACTION_CHOICES):
+                raise serializers.ValidationError({'action': 'Unknown action.'})
+            queryset = queryset.filter(action=action_filter)
+        return queryset.order_by('-created_at', '-id')
