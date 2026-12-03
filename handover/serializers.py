@@ -79,6 +79,12 @@ class HandoverItemSerializer(serializers.ModelSerializer):
                 return attrs[name]
             return getattr(self.instance, name, None) if self.instance is not None else None
 
+        asset = attrs.get('asset')
+        if asset is not None and not all_companies(self.context['request'].user):
+            holder = self.instance.holder if self.instance is not None else attrs['holder']
+            if asset.company != holder.company:
+                raise Http404
+
         required = REQUIRED_BY_TYPE.get(current('item_type'))
         if required and not current(required):
             raise serializers.ValidationError({required: 'This field is required for this item type.'})

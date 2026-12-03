@@ -10,6 +10,7 @@ from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from credentials.models import Credential
+from hr.models import Asset
 from handover.models import HandoverItem
 
 User = get_user_model()
@@ -166,3 +167,68 @@ class RegisterApiTests(APITestCase):
         response = self.client.post(URL, {'holder': user.id, 'item_type': 'NOTE', 'title': 'x'}, format='json')
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.client.get(URL).status_code, 200)
+
+    def test_asset_from_other_company_is_404_on_create_and_patch(self):
+        foreign = Asset.objects.create(name='Laptop', serial_number='SN1', company='FLAG')
+        self._auth(self.manager)
+        response = self.client.post(URL, {
+            'holder': self.holder.id, 'item_type': 'DEVICE', 'title': 'x', 'asset': foreign.id,
+        }, format='json')
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn(b'SN1', response.content)
+        item = self._item(self.holder, 'FDS')
+        response = self.client.patch(f'{URL}{item.id}/', {'asset': foreign.id}, format='json')
+        self.assertEqual(response.status_code, 404)
+        item.refresh_from_db()
+        self.assertIsNone(item.asset_id)
+
+    def test_asset_from_same_company_allowed(self):
+        own = Asset.objects.create(name='Laptop', serial_number='SN2', company='FDS')
+        self._auth(self.manager)
+        response = self.client.post(URL, {
+            'holder': self.holder.id, 'item_type': 'DEVICE', 'title': 'x', 'asset': own.id,
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()['asset_summary'], {'name': 'Laptop', 'serial_number': 'SN2'})
+
+    def test_non_integer_holder_filter_is_400(self):
+        self._auth(self.manager)
+        self.assertEqual(self.client.get(URL, {'holder': 'abc'}).status_code, 400)
+
+    def test_filters(self):
+        other = make_user('other', 'FDS')
+        a = self._item(self.holder, 'FDS', 'a')
+        b = self._item(other, 'FDS', 'b')
+        HandoverItem.objects.filter(pk=b.pk).update(item_type='LINK', status='RETIRED')
+        self._auth(self.manager)
+        ids = lambda **q: {row['id'] for row in results(self.client.get(URL, q))}  # noqa: E731
+        self.assertEqual(ids(holder=self.holder.id), {a.id})
+        self.assertEqual(ids(item_type='LINK'), {b.id})
+        self.assertEqual(ids(status='RETIRED'), {b.id})
+
+    def test_patch_blanking_required_field_is_400(self):
+        item = self._item(self.holder, 'FDS', phone_number='123')
+        HandoverItem.objects.filter(pk=item.pk).update(item_type='PHONE')
+        self._auth(self.manager)
+        response = self.client.patch(f'{URL}{item.id}/', {'phone_number': ''}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('phone_number', response.json())
+
+    def test_view_own_cannot_patch(self):
+        user = make_user('own', 'FDS', ['handover:view_own'])
+        item = self._item(user, 'FDS')
+        self._auth(user)
+        self.assertEqual(self.client.patch(f'{URL}{item.id}/', {'title': 'z'}, format='json').status_code, 403)
+
+    def test_cross_company_patch_is_404(self):
+        item = self._item(self.flag_holder, 'FLAG')
+        self._auth(self.manager)
+        self.assertEqual(self.client.patch(f'{URL}{item.id}/', {'title': 'z'}, format='json').status_code, 404)
+
+    def test_patch_changing_holder_is_400(self):
+        item = self._item(self.holder, 'FDS')
+        other = make_user('other2', 'FDS')
+        self._auth(self.manager)
+        response = self.client.patch(f'{URL}{item.id}/', {'holder': other.id}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('holder', response.json())

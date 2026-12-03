@@ -1,4 +1,4 @@
-from rest_framework import mixins, viewsets
+from rest_framework import mixins, serializers, viewsets
 
 from .permissions import HandoverAccess, HandoverManage, visible_items
 from .serializers import HandoverItemSerializer
@@ -19,6 +19,8 @@ class HandoverItemViewSet(
     def get_queryset(self):
         queryset = visible_items(self.request.user).select_related('holder', 'credential', 'asset')
         params = self.request.query_params
+        if params.get('holder') and not params['holder'].isdigit():
+            raise serializers.ValidationError({'holder': 'Must be an integer id.'})
         for name in ('holder', 'item_type', 'status'):
             if params.get(name):
                 queryset = queryset.filter(**{name: params[name]})
