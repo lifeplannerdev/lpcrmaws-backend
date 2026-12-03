@@ -3,14 +3,16 @@ import re
 from cryptography.fernet import InvalidToken
 from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404
+from django.views.decorators.debug import sensitive_variables
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.generics import get_object_or_404 as drf_get_object_or_404
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from . import services
-from .models import HandoverAuditLog, HandoverCase, HandoverCaseItem
+from .models import HandoverAuditLog, HandoverCase, HandoverCaseItem, HandoverItem
 from .permissions import (
     HandoverAccess, HandoverManage, HandoverViewAll, all_companies, can_manage, can_reveal, visible_cases, visible_items,
 )
@@ -53,12 +55,17 @@ class HandoverItemViewSet(
         return queryset.order_by('-created_at', '-id')
 
     @action(detail=True, methods=['post'])
+    @sensitive_variables('password')
     def reveal(self, request, pk=None):
         user = request.user
-        item = self.get_object()
-        case_id = RevealSerializer(data=request.data)
-        case_id.is_valid(raise_exception=True)
-        case = get_object_or_404(_reachable_cases(user), pk=case_id.validated_data['case'])
+        body = RevealSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        case = get_object_or_404(_reachable_cases(user), pk=body.validated_data['case'])
+        # The successor may hold no view permission, so an item is also reachable as a row of the case.
+        reachable_items = HandoverItem.objects.filter(
+            Q(pk__in=visible_items(user)) | Q(case_rows__case=case),
+        ).select_related('credential').distinct()
+        item = drf_get_object_or_404(reachable_items, pk=pk)  # also 404s on a non-numeric pk
         # One generic 403 for every denial so the response does not say which condition failed.
         if not (
             can_reveal(user)

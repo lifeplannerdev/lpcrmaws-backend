@@ -56,12 +56,49 @@ class RevealTests(RevealTestBase):
         )
         self.assertEqual(response.status_code, 200, response.content)
 
-    def test_successor_can_reveal_for_own_case(self):
+    def test_successor_with_view_own_can_reveal_for_own_case(self):
         successor = make_user('succ2', 'FDS', ['handover:view_own', 'handover:reveal_secrets'])
         self._name_successor(successor)
         self._auth(successor)
         response = self._reveal()
-        self.assertEqual(response.status_code, 404)  # view_own only sees items it holds (ruling 1)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json(), {'password': PLAINTEXT})
+        log = HandoverAuditLog.objects.get(action='REVEAL_SECRET')
+        self.assertEqual((log.user_id, log.case_id, log.item_id), (successor.id, self.case['id'], self.item.id))
+
+    def test_successor_with_only_reveal_permission_can_reveal(self):
+        successor = make_user('succ4', 'FDS', ['handover:reveal_secrets'])
+        self._name_successor(successor)
+        self._auth(successor)
+        response = self._reveal()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json(), {'password': PLAINTEXT})
+        self.assertEqual(self._count_reveals(), 1)
+
+    def test_reveal_only_successor_gets_404_for_foreign_company_item(self):
+        successor = make_user('succ5', 'FDS', ['handover:reveal_secrets'])
+        self._name_successor(successor)
+        foreign = self._item(make_user('flv2', 'FLAG'), 'f', item_type='LOGIN', credential=self.credential)
+        self._auth(successor)
+        self.assertEqual(self._reveal(item=foreign).status_code, 404)
+        self.assertEqual(self._count_reveals(), 0)
+
+    def test_reveal_only_successor_gets_404_for_item_outside_case_and_scope(self):
+        successor = make_user('succ6', 'FDS', ['handover:reveal_secrets'])
+        self._name_successor(successor)
+        outsider = self._item(make_user('lv5', 'FDS'), 'o', item_type='LOGIN', credential=self.credential)
+        self._auth(successor)
+        self.assertEqual(self._reveal(item=outsider).status_code, 404)  # not a case row and not in view scope
+        self.assertEqual(self._count_reveals(), 0)
+
+    def test_view_all_successor_gets_generic_403_for_item_not_in_case(self):
+        successor = make_user('succ7', 'FDS', ['handover:view_all', 'handover:reveal_secrets'])
+        self._name_successor(successor)
+        outsider = self._item(make_user('lv6', 'FDS'), 'o', item_type='LOGIN', credential=self.credential)
+        self._auth(successor)
+        response = self._reveal(item=outsider)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), GENERIC)
         self.assertEqual(self._count_reveals(), 0)
 
     def test_successor_with_view_all_can_reveal(self):
@@ -122,6 +159,11 @@ class RevealTests(RevealTestBase):
         self.assertEqual(self._reveal(item=foreign).status_code, 404)
         self.assertEqual(self._count_reveals(), 0)
 
+    def test_reveal_404_for_non_numeric_item_id(self):
+        self._auth(self.revealer)
+        response = self.client.post('/api/handover/items/abc/reveal/', {'case': self.case['id']}, format='json')
+        self.assertEqual(response.status_code, 404)
+
     def test_reveal_404_for_unknown_case(self):
         self._auth(self.revealer)
         response = self._reveal(body={'case': 999999})
@@ -143,9 +185,10 @@ class RevealTests(RevealTestBase):
     def test_reveal_fails_when_audit_write_fails(self):
         self._auth(self.revealer)
         with mock.patch('handover.views.HandoverAuditLog.objects.create', side_effect=RuntimeError('db down')):
-            with self.assertLogs('django.request', 'ERROR'), self.assertRaises(RuntimeError):
+            with self.assertLogs('django.request', 'ERROR') as logs, self.assertRaises(RuntimeError):
                 self._reveal()  # propagates: no response, so no password, is produced
         self.assertEqual(self._count_reveals(), 0)
+        self.assertNotIn(PLAINTEXT, ' '.join(logs.output))
 
 
 class AuditTests(RevealTestBase):
