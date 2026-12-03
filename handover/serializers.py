@@ -8,6 +8,7 @@ from credentials.models import Credential
 
 from .models import HandoverAuditLog, HandoverCase, HandoverCaseItem, HandoverItem
 from .permissions import all_companies
+from .services import row_needs_rotation
 
 User = get_user_model()
 
@@ -28,6 +29,16 @@ def credential_summary(credential):
     if credential is None:
         return None
     return {'title': credential.title, 'username': credential.username, 'web_mail': credential.web_mail}
+
+
+def asset_summary(asset):
+    if asset is None:
+        return None
+    return {'name': asset.name, 'serial_number': asset.serial_number}
+
+
+def file_url(item):
+    return item.file.url if item.file else None
 
 
 class HandoverItemSerializer(serializers.ModelSerializer):
@@ -53,13 +64,10 @@ class HandoverItemSerializer(serializers.ModelSerializer):
         return credential_summary(obj.credential)
 
     def get_asset_summary(self, obj):
-        asset = obj.asset
-        if asset is None:
-            return None
-        return {'name': asset.name, 'serial_number': asset.serial_number}
+        return asset_summary(obj.asset)
 
     def get_file_url(self, obj):
-        return obj.file.url if obj.file else None
+        return file_url(obj)
 
     def validate_holder(self, holder):
         if self.instance is not None:
@@ -108,14 +116,30 @@ def _name(user):
 class HandoverCaseItemSerializer(serializers.ModelSerializer):
     new_holder_name = serializers.SerializerMethodField()
     credential_summary = serializers.SerializerMethodField()
+    item_detail = serializers.SerializerMethodField()
+    needs_rotation = serializers.SerializerMethodField()
 
     class Meta:
         model = HandoverCaseItem
         fields = [
             'id', 'item', 'title_snapshot', 'type_snapshot', 'action', 'new_holder', 'new_holder_name', 'note',
-            'rotation_confirmed', 'resolved_by', 'resolved_at', 'credential_summary',
+            'rotation_confirmed', 'needs_rotation', 'resolved_by', 'resolved_at', 'credential_summary', 'item_detail',
         ]
         read_only_fields = fields
+
+    def get_item_detail(self, obj):
+        # Explicit allow-list: credential data appears only in credential_summary, never here.
+        item = obj.item
+        return {
+            'item_type': item.item_type, 'details': item.details, 'phone_number': item.phone_number,
+            'phone_kind': item.phone_kind, 'voxbay_ref': item.voxbay_ref, 'url': item.url, 'file_url': file_url(item),
+            'asset_summary': asset_summary(item.asset), 'status': item.status, 'holder': item.holder_id,
+            'holder_name': _name(item.holder),
+        }
+
+    def get_needs_rotation(self, obj):
+        # Whether reassigning this row requires rotation_confirmed (the server enforces it for REASSIGN rows).
+        return row_needs_rotation(obj, action='REASSIGN')
 
     def get_new_holder_name(self, obj):
         return _name(obj.new_holder)

@@ -1,3 +1,4 @@
+import json
 import logging
 
 from cryptography.fernet import Fernet
@@ -413,3 +414,216 @@ class CancelAndLeakTests(CaseApiTestBase):
             self.assertNotIn(credential.encrypted_password.encode(), response.content)
         row = self.client.get(f'{URL}{case["id"]}/').json()['rows'][0]
         self.assertEqual(row['credential_summary'], {'title': 'Portal', 'username': 'u', 'web_mail': 'u@x.com'})
+        detail = json.dumps(row['item_detail'])
+        self.assertNotIn(PLAINTEXT, detail)
+        self.assertNotIn(credential.encrypted_password, detail)
+        self.assertFalse({'password', 'encrypted_password', 'credential'} & set(row['item_detail']))
+
+
+class CaseListFilterTests(CaseApiTestBase):
+    def _case_with_status(self, leaver, status):
+        case = HandoverCase.objects.create(
+            company=leaver.company, leaver=leaver, status=status, opened_by=self.manager,
+        )
+        return case.id
+
+    def test_status_filter_returns_only_matching_cases(self):
+        in_progress = self._case_with_status(self.leaver, 'IN_PROGRESS')
+        closed = self._case_with_status(make_user('old', 'FDS'), 'CLOSED')
+        cancelled = self._case_with_status(make_user('gone', 'FDS'), 'CANCELLED')
+        awaiting = self._case_with_status(make_user('wait', 'FDS'), 'AWAITING_SIGNOFF')
+        self._auth(self.manager)
+        ids = lambda query: sorted(row['id'] for row in results(self.client.get(f'{URL}?status={query}')))
+        self.assertEqual(ids('CLOSED'), [closed])
+        self.assertEqual(ids('CANCELLED'), [cancelled])
+        self.assertEqual(ids('open'), sorted([in_progress, awaiting]))
+        self.assertEqual(len(results(self.client.get(URL))), 4)
+
+    def test_unknown_status_is_400(self):
+        self._auth(self.manager)
+        self.assertEqual(self.client.get(f'{URL}?status=BOGUS').status_code, 400)
+
+    def test_status_filter_cannot_widen_scope(self):
+        self._case_with_status(make_user('flag-leaver', 'FLAG'), 'IN_PROGRESS')
+        self._auth(self.manager)
+        for query in ('IN_PROGRESS', 'open'):
+            self.assertEqual(results(self.client.get(f'{URL}?status={query}')), [])
+
+
+class SuccessorAccessTests(CaseApiTestBase):
+    def test_successor_without_permission_can_retrieve_own_case_only(self):
+        self._item(self.leaver, 'a')
+        own = self._open(successor=self.successor)
+        other_same_company = self._open(leaver=make_user('other', 'FDS'))
+        flag_manager = make_user('flag-mgr', 'FLAG', ['handover:manage'])
+        self._auth(flag_manager)
+        response = self.client.post(URL, {'leaver': make_user('flag-leaver', 'FLAG').id}, format='json')
+        cross_company = response.json()
+
+        self._auth(self.successor)
+        response = self.client.get(f'{URL}{own["id"]}/')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(
+            HandoverAuditLog.objects.filter(action='VIEW_CASE', case_id=own['id'], user=self.successor).exists()
+        )
+        self.assertEqual(self.client.get(f'{URL}{other_same_company["id"]}/').status_code, 404)
+        self.assertEqual(self.client.get(f'{URL}{cross_company["id"]}/').status_code, 404)
+        self.assertEqual(self.client.get(URL).status_code, 403)  # list still needs a handover permission
+
+        row_id = own['rows'][0]['id']
+        self.assertEqual(self._post(own['id'], 'cancel').status_code, 403)
+        self.assertEqual(self._post(own['id'], 'request-signoff').status_code, 403)
+        self.assertEqual(self._post(own['id'], 'close').status_code, 403)
+        self.assertEqual(self._post(own['id'], 'successor', {'successor': self.successor.id}).status_code, 403)
+        self.assertEqual(self._post(own['id'], 'add-item', {'item_type': 'NOTE', 'title': 'x'}).status_code, 403)
+        self.assertEqual(self._resolve(own['id'], row_id, action='RETIRE').status_code, 403)
+        self.assertEqual(HandoverCase.objects.get(pk=own['id']).status, 'IN_PROGRESS')
+
+    def test_user_without_permission_who_is_not_successor_gets_404(self):
+        case = self._open(successor=self.successor)
+        self._auth(make_user('nobody', 'FDS'))
+        self.assertEqual(self.client.get(f'{URL}{case["id"]}/').status_code, 404)
+
+
+class RowItemDetailTests(CaseApiTestBase):
+    def test_rows_carry_item_detail(self):
+        from hr.models import Asset
+        asset = Asset.objects.create(name='Laptop', serial_number='SN9', company='FDS')
+        self._item(
+            self.leaver, 'Office SIM', item_type='PHONE', details='Airtel', phone_number='+911234',
+            phone_kind='SIM', voxbay_ref='VX1', url='https://x.example.com', asset=asset,
+        )
+        case = self._open(successor=self.successor)
+        detail = case['rows'][0]['item_detail']
+        self.assertEqual(detail, {
+            'item_type': 'PHONE', 'details': 'Airtel', 'phone_number': '+911234', 'phone_kind': 'SIM',
+            'voxbay_ref': 'VX1', 'url': 'https://x.example.com', 'file_url': None,
+            'asset_summary': {'name': 'Laptop', 'serial_number': 'SN9'}, 'status': 'ACTIVE',
+            'holder': self.leaver.id, 'holder_name': 'leaver',
+        })
+
+    def test_row_details_do_not_add_queries_per_row(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from hr.models import Asset
+
+        def add_rows(count, offset):
+            for n in range(count):
+                credential = self._credential(self.manager)
+                asset = Asset.objects.create(name=f'L{offset + n}', serial_number=f'S{offset + n}', company='FDS')
+                holder = make_user(f'h{offset + n}', 'FDS')
+                item = self._item(holder, f'i{offset + n}', item_type='LOGIN', credential=credential, asset=asset)
+                HandoverCaseItem.objects.create(
+                    case_id=case['id'], item=item, action='REASSIGN', new_holder=self.successor,
+                    resolved_by=self.manager, title_snapshot=item.title, type_snapshot='LOGIN',
+                )
+
+        def count_queries():
+            self._auth(self.manager)
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertEqual(self.client.get(f'{URL}{case["id"]}/').status_code, 200)
+            return len(ctx.captured_queries)
+
+        case = self._open(successor=self.successor)
+        add_rows(2, 0)
+        small = count_queries()
+        add_rows(5, 10)
+        self.assertEqual(count_queries(), small)
+
+
+class CloseHardeningTests(CaseApiTestBase):
+    def test_close_409_when_item_holder_changed_mid_case(self):
+        case_id, item = self._ready_case()
+        HandoverItem.objects.filter(pk=item.pk).update(holder=self.manager)
+        self.assertEqual(self._post(case_id, 'close').status_code, 409)
+        case = HandoverCase.objects.get(pk=case_id)
+        self.assertEqual((case.status, case.closed_at), ('AWAITING_SIGNOFF', None))
+        item.refresh_from_db()
+        self.assertEqual((item.holder, item.status), (self.manager, 'ACTIVE'))
+
+    def test_close_409_when_item_retired_through_items_api_mid_case(self):
+        credential = self._credential(self.manager)
+        case_id, item = self._ready_case(item_type='LOGIN', credential=credential)
+        response = self.client.patch(f'/api/handover/items/{item.id}/', {'status': 'RETIRED'}, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self._post(case_id, 'close').status_code, 409)
+        self.assertEqual(HandoverCase.objects.get(pk=case_id).status, 'AWAITING_SIGNOFF')
+        item.refresh_from_db()
+        credential.refresh_from_db()
+        self.assertEqual((item.holder, item.status), (self.leaver, 'RETIRED'))
+        self.assertEqual(credential.created_by, self.manager)
+        self.assertFalse(credential.shared_users.exists())
+
+    def test_close_409_when_new_holder_or_successor_inactive(self):
+        case_id, item = self._ready_case()
+        User.objects.filter(pk=self.successor.pk).update(is_active=False)
+        self.assertEqual(self._post(case_id, 'close').status_code, 409)
+        item.refresh_from_db()
+        self.assertEqual((item.holder, item.status), (self.leaver, 'ACTIVE'))
+        self.assertEqual(HandoverCase.objects.get(pk=case_id).status, 'AWAITING_SIGNOFF')
+
+    def test_close_409_when_other_new_holder_inactive(self):
+        other = make_user('other-holder', 'FDS')
+        item = self._item(self.leaver, 'thing')
+        case = self._open(successor=self.successor)
+        self._resolve(case['id'], case['rows'][0]['id'], action='REASSIGN', new_holder=other.id)
+        self._post(case['id'], 'request-signoff')
+        self._auth(self.successor)
+        self._post(case['id'], 'signoff')
+        self._auth(self.manager)
+        User.objects.filter(pk=other.pk).update(is_active=False)
+        self.assertEqual(self._post(case['id'], 'close').status_code, 409)
+        item.refresh_from_db()
+        self.assertEqual(item.holder, self.leaver)
+
+    def test_leaver_cannot_sign_off_own_case(self):
+        for leaver in (make_user('signer-leaver', 'FDS', ['handover:signoff', 'handover:view_all']),
+                       make_user('super-leaver', 'FDS', is_superuser=True)):
+            self.leaver = leaver
+            self._item(leaver, 'a')
+            case = self._open(successor=self.successor)
+            self._resolve(case['id'], case['rows'][0]['id'], action='RETIRE')
+            self.assertEqual(self._post(case['id'], 'request-signoff').status_code, 200)
+            self._auth(leaver)
+            response = self._post(case['id'], 'signoff')
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.json(), {'detail': 'Not allowed.'})
+            self.assertIsNone(HandoverCase.objects.get(pk=case['id']).signed_off_by)
+            self._auth(self.manager)
+            self._post(case['id'], 'cancel')
+
+    def test_note_with_credential_needs_rotation(self):
+        credential = self._credential(self.leaver)
+        self._item(self.leaver, 'Shared doc', item_type='NOTE', credential=credential)
+        case = self._open(successor=self.successor)
+        row_id = case['rows'][0]['id']
+        self.assertTrue(case['rows'][0]['needs_rotation'])
+        self._resolve(case['id'], row_id, action='REASSIGN')
+        self.assertEqual(self._post(case['id'], 'request-signoff').status_code, 400)
+
+        # Close enforces the same rule even if the case reached sign-off somehow.
+        HandoverCase.objects.filter(pk=case['id']).update(
+            status='AWAITING_SIGNOFF', signed_off_by=self.successor, signed_off_at='2026-12-01T00:00:00Z',
+        )
+        self.assertEqual(self._post(case['id'], 'close').status_code, 409)
+        credential.refresh_from_db()
+        self.assertEqual(credential.created_by, self.leaver)
+
+    def test_login_without_credential_still_needs_rotation_and_plain_note_does_not(self):
+        self._item(self.leaver, 'Portal', item_type='LOGIN')
+        self._item(self.leaver, 'Duties', item_type='NOTE')
+        case = self._open(successor=self.successor)
+        flags = {row['type_snapshot']: row['needs_rotation'] for row in case['rows']}
+        self.assertEqual(flags, {'LOGIN': True, 'NOTE': False})
+        for row in case['rows']:
+            self._resolve(case['id'], row['id'], action='REASSIGN')
+        self.assertEqual(self._post(case['id'], 'request-signoff').status_code, 400)
+
+    def test_add_item_forces_active_status_and_leaver_holder(self):
+        case = self._open()
+        response = self._post(case['id'], 'add-item', {
+            'item_type': 'NOTE', 'title': 'Sneaky', 'status': 'RETIRED', 'holder': self.manager.id, 'company': 'FLAG',
+        })
+        self.assertEqual(response.status_code, 201, response.content)
+        item = HandoverItem.objects.get(title='Sneaky')
+        self.assertEqual((item.status, item.holder, item.company), ('ACTIVE', self.leaver, 'FDS'))

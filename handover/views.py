@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from . import services
-from .models import HandoverAuditLog, HandoverCase, HandoverCaseItem, HandoverItem
+from .models import OPEN_CASE_STATUSES, HandoverAuditLog, HandoverCase, HandoverCaseItem, HandoverItem
 from .permissions import (
     HandoverAccess, HandoverManage, HandoverViewAll, all_companies, can_manage, can_reveal, visible_cases, visible_items,
 )
@@ -89,8 +89,18 @@ class HandoverItemViewSet(
         return response
 
 
+def _filter_status(queryset, value):
+    if not value:
+        return queryset
+    if value == 'open':
+        return queryset.filter(status__in=OPEN_CASE_STATUSES)
+    if value not in dict(HandoverCase.STATUS_CHOICES):
+        raise serializers.ValidationError({'status': 'Unknown status.'})
+    return queryset.filter(status=value)
+
+
 def _with_rows(queryset):
-    rows = HandoverCaseItem.objects.select_related('item__credential', 'new_holder')
+    rows = HandoverCaseItem.objects.select_related('item__credential', 'item__asset', 'item__holder', 'new_holder')
     return queryset.select_related('leaver', 'successor', 'opened_by').prefetch_related(Prefetch('rows', queryset=rows))
 
 
@@ -104,15 +114,18 @@ class HandoverCaseViewSet(
     def get_permissions(self):
         if self.action == 'create':
             return [HandoverManage()]
-        if self.action == 'signoff':
+        if self.action in ('retrieve', 'signoff'):
             return [IsAuthenticated()]  # the named successor may hold no handover permission
         return [HandoverAccess()]
 
     def get_queryset(self):
         user = self.request.user
-        queryset = visible_cases(user)
-        if self.action == 'signoff':
+        if self.action in ('retrieve', 'signoff'):
             queryset = _reachable_cases(user)
+        else:
+            queryset = visible_cases(user)
+        if self.action == 'list':
+            queryset = _filter_status(queryset, self.request.query_params.get('status'))
         return _with_rows(queryset).order_by('-opened_at', '-id')
 
     def handle_exception(self, exc):

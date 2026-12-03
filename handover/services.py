@@ -44,8 +44,20 @@ def _add_row(case, item):
     )
 
 
-def _rotation_missing(case):
-    return case.rows.filter(action='REASSIGN', type_snapshot__in=ROTATION_TYPES, rotation_confirmed=False).exists()
+def row_needs_rotation(row, action=None):
+    """The one rotation rule: a REASSIGN row of a LOGIN/MAILBOX item, or of any item linked to a vault credential.
+
+    These are exactly the rows whose vault ownership moves at close. Pass action='REASSIGN' to ask whether the
+    row would need rotation if reassigned.
+    """
+    if (action or row.action) != 'REASSIGN':
+        return False
+    item = row.item
+    return row.type_snapshot in ROTATION_TYPES or item.item_type in ROTATION_TYPES or item.credential_id is not None
+
+
+def _rotation_missing(rows):
+    return any(row_needs_rotation(row) and not row.rotation_confirmed for row in rows)
 
 
 def open_case(actor, leaver, successor=None, last_working_day=None, reason='', notes='',
@@ -87,7 +99,9 @@ def add_item_to_case(actor, case, item_data):
     with transaction.atomic():
         case = _lock(case)
         _require_status(case, 'IN_PROGRESS')
-        item_data = {**item_data, 'holder': case.leaver, 'company': case.leaver.company, 'created_by': actor}
+        item_data = {
+            **item_data, 'holder': case.leaver, 'company': case.leaver.company, 'status': 'ACTIVE', 'created_by': actor,
+        }
         item = HandoverItem.objects.create(**item_data)
         row = _add_row(case, item)
     return row
@@ -128,8 +142,10 @@ def request_signoff(actor, case):
             raise HandoverError('Choose a successor before requesting sign-off.')
         if case.rows.filter(action='PENDING').exists():
             raise HandoverError('Every checklist row must be reassigned or retired first.')
-        if _rotation_missing(case):
-            raise HandoverError('Confirm the password rotation on every reassigned login and mailbox first.')
+        if _rotation_missing(case.rows.select_related('item')):
+            raise HandoverError(
+                'Confirm the password rotation on every reassigned login, mailbox or vault-linked item first.',
+            )
         case.status = 'AWAITING_SIGNOFF'
         case.save(update_fields=['status'])
     return case
@@ -138,8 +154,9 @@ def request_signoff(actor, case):
 def sign_off(actor, case):
     with transaction.atomic():
         case = _lock(case)
-        if not (actor.pk == case.successor_id or can_signoff(actor)):
-            raise HandoverError('Only the successor or a sign-off approver can sign off.', 403)
+        # The leaver never signs off their own handover, whatever permissions they hold.
+        if actor.pk == case.leaver_id or not (actor.pk == case.successor_id or can_signoff(actor)):
+            raise HandoverError('Not allowed.', 403)
         _require_status(case, 'AWAITING_SIGNOFF')
         if case.signed_off_at is not None:
             raise HandoverError('Case is already signed off.', 409)
@@ -157,10 +174,23 @@ def close_case(actor, case, confirm_deactivate=False):
         _require_status(case, 'AWAITING_SIGNOFF')
         if case.signed_off_at is None:
             raise HandoverError('Case must be signed off before it can close.', 409)
-        if case.rows.filter(action='PENDING').exists() or _rotation_missing(case):
-            raise HandoverError('Case has unresolved rows or unconfirmed rotations.', 409)
 
-        rows = case.rows.select_related('item__credential', 'new_holder')
+        rows = list(case.rows.select_related('new_holder'))
+        # Lock the register rows too and check them under the lock: the register may have changed meanwhile.
+        items = HandoverItem.objects.select_for_update(of=('self',)).select_related('credential').in_bulk(
+            [row.item_id for row in rows],
+        )
+        for row in rows:
+            row.item = items[row.item_id]
+        if any(row.action == 'PENDING' for row in rows) or _rotation_missing(rows):
+            raise HandoverError('Case has unresolved rows or unconfirmed rotations.', 409)
+        if any(row.item.holder_id != case.leaver_id or row.item.status != 'ACTIVE' for row in rows):
+            raise HandoverError('An item changed during the handover; reload the case.', 409)
+        if (case.successor is not None and not case.successor.is_active) or any(
+            row.new_holder is not None and not row.new_holder.is_active for row in rows
+        ):
+            raise HandoverError('The successor or a new holder is no longer active.', 409)
+
         for row in rows:
             item = row.item
             if row.action == 'REASSIGN':
