@@ -48,6 +48,7 @@ INSTALLED_APPS = [
     'chats',
     'notifications',
     'credentials',
+    'handover',
     'feeds',
     'programs',
     'students',
