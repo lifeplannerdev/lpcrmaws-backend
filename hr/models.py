@@ -122,6 +122,22 @@ class Branch(models.Model):
         return f"{self.name} - {self.company}"
 
 
+class Floor(models.Model):
+    branch = models.ForeignKey(Branch, on_delete=models.CASCADE, related_name='floors')
+    name = models.CharField(max_length=100)
+    level = models.IntegerField(default=0, help_text="Used for ordering floors")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['branch__name', 'level', 'name']
+        constraints = [
+            models.UniqueConstraint(fields=['branch', 'name'], name='unique_floor_name_per_branch'),
+        ]
+
+    def __str__(self):
+        return f"{self.branch.name} - {self.name}"
+
+
 class Location(models.Model):
     COMPANY_CHOICES = [
         ('LP', 'LP'),
@@ -131,6 +147,7 @@ class Location(models.Model):
     name = models.CharField(max_length=255)
     company = models.CharField(max_length=10, choices=COMPANY_CHOICES, default='LP', db_index=True)
     branch = models.ForeignKey(Branch, on_delete=models.SET_NULL, null=True, blank=True, related_name='locations')
+    floor = models.ForeignKey(Floor, on_delete=models.SET_NULL, null=True, blank=True, related_name='rooms')
     assigned_to = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -151,8 +168,20 @@ class Location(models.Model):
         super().save(*args, **kwargs)
 
 
+UNIT_TRACKED_NAMES = {
+    'ac', 'pc', 'laptop', 'monitor', 'ups', 'phone', 'ip phone', 'colour printer',
+    'printer', 'tv', 'projector', 'wifi router', 'router', 'web cam', 'webcam',
+    'amplifier', 'speaker', 'sub woofer', 'mic', 'keyboard', 'mouse', 'mobile', 'sim',
+}
+
+
 class AssetCategory(models.Model):
+    TRACKING_CHOICES = [
+        ('UNIT', 'Unit'),
+        ('BULK', 'Bulk'),
+    ]
     name = models.CharField(max_length=100, unique=True)
+    tracking = models.CharField(max_length=10, choices=TRACKING_CHOICES, default='UNIT')
     classification = models.CharField(
         max_length=100,
         blank=True,
@@ -171,7 +200,23 @@ class AssetCategory(models.Model):
     def save(self, *args, **kwargs):
         if not self.classification:
             self.classification = self.get_classification()
+        if self._state.adding:
+            self.tracking = self.get_tracking()
         super().save(*args, **kwargs)
+
+    def get_tracking(self):
+        """UNIT for individually tracked equipment, BULK for everything else."""
+        clean = ' '.join((self.name or '').strip().lower().split())
+        if clean in UNIT_TRACKED_NAMES:
+            return 'UNIT'
+        # simple plural forms: laptops, pcs, mice, ip phones, acs
+        if clean.endswith('s') and clean[:-1] in UNIT_TRACKED_NAMES:
+            return 'UNIT'
+        if clean.endswith('es') and clean[:-2] in UNIT_TRACKED_NAMES:
+            return 'UNIT'
+        if clean == 'mice':
+            return 'UNIT'
+        return 'BULK'
 
     def get_classification(self):
         if self.classification:
@@ -335,6 +380,12 @@ class Asset(models.Model):
         ('FLAG', 'FLAG'),
         ('FDS', 'FILMAATIC'),
     ]
+    STATUS_CHOICES = [
+        ('IN_USE', 'In use'),
+        ('IN_POOL', 'In pool'),
+        ('NEEDS_VERIFICATION', 'Needs verification'),
+        ('RETIRED', 'Retired'),
+    ]
 
     name = models.CharField(max_length=255)
     serial_number = models.CharField(max_length=100, blank=True, null=True)
@@ -380,7 +431,12 @@ class Asset(models.Model):
     
     purchase_date = models.DateField(null=True, blank=True)
     notes = models.TextField(blank=True, null=True)
-    
+
+    quantity = models.PositiveIntegerField(default=1)
+    asset_tag = models.CharField(max_length=60, blank=True, null=True, editable=False)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='IN_USE', db_index=True)
+    verify_note = models.TextField(blank=True, default='')
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -388,6 +444,13 @@ class Asset(models.Model):
         verbose_name = 'Asset'
         verbose_name_plural = 'Assets'
         ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['company', 'asset_tag'],
+                condition=models.Q(asset_tag__isnull=False),
+                name='unique_asset_tag_per_company',
+            ),
+        ]
 
     def __str__(self):
         category_name = self.category.name if self.category else "Uncategorized"
@@ -406,10 +469,124 @@ class Asset(models.Model):
                 return inferred
         return cat_cls or 'General Assets'
         
+    def _tag_prefix(self):
+        import re
+        branch_name = self.branch.name if self.branch_id else self.company
+        branch_code = re.sub(r'[^A-Z0-9]', '', branch_name.upper())[:4] or self.company
+        item_name = (self.category.name if self.category_id else self.name) or 'ITEM'
+        item_code = re.sub(r'[^A-Z0-9]', '', item_name.upper())[:4] or 'ITEM'
+        return f"{branch_code}-{item_code}-"
+
+    def _generate_asset_tag(self):
+        prefix = self._tag_prefix()
+        last = 0
+        for tag in Asset.objects.filter(company=self.company, asset_tag__startswith=prefix).values_list('asset_tag', flat=True):
+            suffix = tag[len(prefix):]
+            if suffix.isdigit():
+                last = max(last, int(suffix))
+        return f"{prefix}{last + 1:04d}"
+
     def save(self, *args, **kwargs):
+        from django.core.exceptions import ValidationError
         if self.assigned_location and not self.branch:
             self.branch = self.assigned_location.branch
+        if self.category_id and self.category.tracking == 'UNIT' and self.quantity != 1:
+            raise ValidationError({'quantity': 'A unit-tracked asset must have quantity 1.'})
+        if not self.asset_tag:
+            self.asset_tag = self._generate_asset_tag()
         super().save(*args, **kwargs)
+
+class AssetLog(models.Model):
+    ACTION_CHOICES = [
+        ('CREATED', 'Created'),
+        ('EDITED', 'Edited'),
+        ('MOVED', 'Moved'),
+        ('ASSIGNED', 'Assigned'),
+        ('RETURNED', 'Returned'),
+        ('POOLED', 'Pooled'),
+        ('RETIRED', 'Retired'),
+        ('QTY_CHANGED', 'Quantity changed'),
+        ('IMPORTED', 'Imported'),
+        ('DELETED', 'Deleted'),
+    ]
+    COMPANY_CHOICES = Asset.COMPANY_CHOICES
+
+    asset = models.ForeignKey(Asset, on_delete=models.SET_NULL, null=True, blank=True, related_name='logs')
+    company = models.CharField(max_length=10, choices=COMPANY_CHOICES, default='LP', db_index=True)
+    asset_label = models.CharField(max_length=300, blank=True, default='')
+    action = models.CharField(max_length=20, choices=ACTION_CHOICES, db_index=True)
+    quantity = models.IntegerField(default=1)
+    from_location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    to_location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    from_holder = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    to_holder = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    reason = models.CharField(max_length=200, blank=True, default='')
+    note = models.TextField(blank=True, default='')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    handover = models.ForeignKey('AssetHandover', on_delete=models.SET_NULL, null=True, blank=True, related_name='logs')
+    case = models.ForeignKey('handover.HandoverCase', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"{self.action} {self.asset_label} x{self.quantity}"
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None and AssetLog.objects.filter(pk=self.pk).exists():
+            raise RuntimeError('AssetLog is append-only; existing rows cannot be modified.')
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise RuntimeError('AssetLog is append-only; rows cannot be deleted.')
+
+
+class AssetHandover(models.Model):
+    STATUS_CHOICES = [
+        ('PENDING', 'Pending'),
+        ('COMPLETED', 'Completed'),
+        ('REJECTED', 'Rejected'),
+        ('EXPIRED', 'Expired'),
+        ('CANCELLED', 'Cancelled'),
+    ]
+    REASON_CHOICES = [
+        ('EMPLOYEE_LEFT', 'Employee left'),
+        ('NO_SUCCESSOR', 'No successor'),
+        ('SPARE', 'Spare or unused'),
+        ('OTHER', 'Other'),
+    ]
+    FALLBACK_CHOICES = [
+        ('NONE', 'None'),
+        ('SPACE_MANAGER', 'Space manager'),
+        ('POOL', 'Unassigned pool'),
+    ]
+    COMPANY_CHOICES = Asset.COMPANY_CHOICES
+
+    asset = models.ForeignKey(Asset, on_delete=models.CASCADE, related_name='handovers')
+    company = models.CharField(max_length=10, choices=COMPANY_CHOICES, default='LP', db_index=True)
+    quantity = models.PositiveIntegerField(default=1)
+    from_holder = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    from_location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    to_holder = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    to_location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default='PENDING', db_index=True)
+    no_recipient_reason = models.CharField(max_length=20, choices=REASON_CHOICES, blank=True, default='')
+    no_recipient_note = models.TextField(blank=True, default='')
+    fallback = models.CharField(max_length=15, choices=FALLBACK_CHOICES, default='NONE')
+    initiated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    accepted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    expires_at = models.DateTimeField(null=True, blank=True)
+    case = models.ForeignKey('handover.HandoverCase', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Handover {self.pk} {self.asset_id} ({self.status})"
+
 
 class DocumentDetail(models.Model):
     COMPANY_CHOICES = [
@@ -483,4 +660,4 @@ class DocumentDetail(models.Model):
         super().save(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.title} ({self.company}) - Expires {self.expiry_date}"
+        return f"{self.title} ({self.company}) - Expires {self.expiry_date}"
