@@ -563,7 +563,7 @@ class AssetHandover(models.Model):
     ]
     COMPANY_CHOICES = Asset.COMPANY_CHOICES
 
-    asset = models.ForeignKey(Asset, on_delete=models.CASCADE, related_name='handovers')
+    asset = models.ForeignKey(Asset, on_delete=models.SET_NULL, null=True, blank=True, related_name='handovers')
     company = models.CharField(max_length=10, choices=COMPANY_CHOICES, default='LP', db_index=True)
     quantity = models.PositiveIntegerField(default=1)
     from_holder = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')

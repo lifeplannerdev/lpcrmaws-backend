@@ -319,3 +319,24 @@ class AssetApiTests(APITestCase):
         u = self.unit()
         r = self.client.get(f'/api/assets/{u.pk}/')
         self.assertEqual(r.data['category_details']['tracking'], 'UNIT')
+
+    def test_asset_delete_keeps_handover_rows(self):
+        a = self.unit()
+        h = hs.start_handover(self.admin, a, 1, to_holder=self.recipient)
+        self.assertEqual(self.client.delete(f'/api/assets/{a.pk}/').status_code, 204)
+        h.refresh_from_db()
+        self.assertIsNone(h.asset_id)
+        data = self.client.get('/api/asset-handovers/').data
+        rows = data['results'] if isinstance(data, dict) else data
+        self.assertIn(h.pk, [x['id'] for x in rows])
+        self.assertIsNone([x for x in rows if x['id'] == h.pk][0]['asset_name'])
+        # a null-asset pending handover answers 404, never 500
+        self.client.force_authenticate(self.recipient)
+        self.assertEqual(self.client.post(f'/api/asset-handovers/{h.pk}/accept/').status_code, 404)
+
+    def test_full_line_bulk_merge_keeps_handover_rows(self):
+        src = self.bulk(qty=4)
+        self.bulk(qty=3, room=self.room2)
+        h = hs.start_handover(self.admin, src, 4, to_location=self.room2)
+        self.assertFalse(Asset.objects.filter(pk=src.pk).exists())
+        self.assertTrue(AssetHandover.objects.filter(pk=h.pk, asset__isnull=True).exists())

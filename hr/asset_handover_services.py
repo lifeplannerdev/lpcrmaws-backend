@@ -301,6 +301,11 @@ def _expire_one(pk):
     ho0 = AssetHandover.objects.filter(pk=pk, status='PENDING').first()
     if ho0 is None:
         return False
+    if ho0.asset_id is None:
+        ho0.status = 'CANCELLED'
+        ho0.no_recipient_note = f'{ho0.no_recipient_note} [cancelled: asset deleted]'.strip()
+        ho0.save()
+        return False
     asset, ho = _lock_handover_chain(ho0)
     if asset.status == 'RETIRED':
         ho.status = 'CANCELLED'

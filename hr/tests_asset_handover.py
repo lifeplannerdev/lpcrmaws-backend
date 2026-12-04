@@ -316,3 +316,15 @@ class AssetHandoverTests(TestCase):
         before = AssetLog.objects.count()
         hs.resolve_fallback(self.actor, b, 'x')
         self.assertEqual(AssetLog.objects.count(), before + 1)
+
+    def test_expire_pending_cancels_handover_whose_asset_was_deleted(self):
+        a1, h1 = self.pending()
+        a2, h2 = self.pending(self.unit())
+        Asset.objects.filter(pk=a1.pk).delete()
+        h1.refresh_from_db()
+        self.assertIsNone(h1.asset_id)
+        n = hs.expire_pending(now=timezone.now() + timedelta(days=4))
+        h1.refresh_from_db()
+        h2.refresh_from_db()
+        self.assertEqual((n, h1.status, h2.status), (1, 'CANCELLED', 'EXPIRED'))
+        self.assertIn('asset deleted', h1.no_recipient_note)
