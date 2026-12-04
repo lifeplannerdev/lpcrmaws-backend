@@ -2,6 +2,10 @@
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from hr.asset_handover_services import assign_to_holder, cancel_pending_for_asset, resolve_fallback
+from hr.asset_services import AssetError, _is_bulk, retire_asset
+from hr.models import Asset
+
 from .models import OPEN_CASE_STATUSES, HandoverAuditLog, HandoverCase, HandoverCaseItem, HandoverItem
 from .permissions import all_companies, can_signoff
 
@@ -117,8 +121,10 @@ def resolve_row(actor, row, action, new_holder=None, note='', rotation_confirmed
         if action == 'REASSIGN':
             new_holder = new_holder or case.successor
             if new_holder is None:
-                raise HandoverError('Choose a new holder or set the case successor first.')
-            _check_person(actor, case.leaver, new_holder, 'new holder')
+                if row.item.asset_id is None:  # asset rows fall back to the Space Manager or pool at close
+                    raise HandoverError('Choose a new holder or set the case successor first.')
+            else:
+                _check_person(actor, case.leaver, new_holder, 'new holder')
         else:
             new_holder = None
         row.action = action
@@ -138,7 +144,7 @@ def request_signoff(actor, case):
     with transaction.atomic():
         case = _lock(case)
         _require_status(case, 'IN_PROGRESS')
-        if case.successor_id is None:
+        if case.successor_id is None and case.rows.filter(action='REASSIGN', item__asset__isnull=True).exists():
             raise HandoverError('Choose a successor before requesting sign-off.')
         if case.rows.filter(action='PENDING').exists():
             raise HandoverError('Every checklist row must be reassigned or retired first.')
@@ -167,6 +173,32 @@ def sign_off(actor, case):
     return case
 
 
+def _move_asset(actor, case, row):
+    """Move the register item's linked asset through the asset services, inside the close transaction.
+
+    Returns the person now holding the asset (None when retired or pooled). An AssetError rolls the
+    whole close back as a 409.
+    """
+    asset_id = row.item.asset_id
+    reason = f'Handover case #{case.pk}'
+    try:
+        asset = Asset.objects.select_related('category').filter(pk=asset_id).first()
+        if asset is None:
+            return None
+        if row.action == 'RETIRE':
+            retire_asset(actor, asset, reason, case=case)
+            return None
+        if row.new_holder is not None and not _is_bulk(asset):
+            holder = assign_to_holder(actor, asset, row.new_holder, reason=reason, case=case).assigned_to
+            cancel_pending_for_asset(asset_id, 'asset reassigned by exit handover')
+            return holder
+        locked, _outcome = resolve_fallback(actor, asset, reason, case=case)
+        cancel_pending_for_asset(asset_id, 'asset reassigned by exit handover')
+        return locked.assigned_to
+    except AssetError as exc:
+        raise HandoverError(exc.message, 409)
+
+
 def close_case(actor, case, confirm_deactivate=False):
     """Apply the checklist to the register. Returns (case, leaver_deactivated)."""
     with transaction.atomic():
@@ -193,13 +225,16 @@ def close_case(actor, case, confirm_deactivate=False):
 
         for row in rows:
             item = row.item
+            moved_to = _move_asset(actor, case, row) if item.asset_id is not None else None
             if row.action == 'REASSIGN':
-                item.holder = row.new_holder
-                item.company = row.new_holder.company
+                new_holder = row.new_holder or moved_to
+                if new_holder is not None:
+                    item.holder = new_holder
+                    item.company = new_holder.company
                 item.status = 'TRANSFERRED'
-                if item.credential is not None:
-                    item.credential.shared_users.add(row.new_holder)
-                    item.credential.created_by = row.new_holder
+                if item.credential is not None and new_holder is not None:
+                    item.credential.shared_users.add(new_holder)
+                    item.credential.created_by = new_holder
                     item.credential.save(update_fields=['created_by'])
             else:
                 item.status = 'RETIRED'

@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import DatabaseError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from accounts.permissions import has_dynamic_permission
@@ -311,3 +312,41 @@ def _expire_one(pk):
     ho.fallback = outcome
     ho.save()
     return True
+
+
+def cancel_pending_for_asset(asset_id, why):
+    """Cancel every PENDING handover of an asset. Call after the room and asset rows are locked."""
+    count = 0
+    for ho in AssetHandover.objects.select_for_update().filter(asset_id=asset_id, status='PENDING'):
+        ho.status = 'CANCELLED'
+        ho.no_recipient_note = f'{ho.no_recipient_note} [cancelled: {why}]'.strip()
+        ho.save()
+        count += 1
+    return count
+
+
+def release_assets_of_user(actor, user, reason, case=None):
+    """A person left: every asset they hold goes to its room's Space Manager, else the pool.
+
+    Pending handovers to or from the user are cancelled first. Each asset is isolated: one that
+    fails is logged and skipped. Returns the number of assets released. Not atomic as a whole on
+    purpose, so each per-asset commit (including stale-guard cancellations) stands on its own.
+    """
+    pending = AssetHandover.objects.filter(status='PENDING').filter(
+        Q(to_holder=user) | Q(from_holder=user)).values_list('pk', flat=True)
+    for pk in list(pending):
+        try:
+            _cancel_with_note(pk, f'{user} left')
+        except DatabaseError:
+            logger.warning('Handover %s could not be cancelled', pk, exc_info=True)
+    released = 0
+    for asset in list(Asset.objects.filter(assigned_to=user).order_by('pk')):
+        try:
+            resolve_fallback(actor, asset, reason, case=case)
+            released += 1
+        except AssetError as exc:
+            logger.warning('Asset %s not released from user %s: %s', asset.pk, user.pk, exc.message)
+        except DatabaseError:
+            logger.warning('Asset %s not released from user %s: database error', asset.pk, user.pk,
+                           exc_info=True)
+    return released

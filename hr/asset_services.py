@@ -6,7 +6,7 @@ changes with select_for_update(), and writes exactly one AssetLog row via _log()
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
-from hr.models import Asset, AssetLog, Location
+from hr.models import Asset, AssetHandover, AssetLog, Location
 
 TAG_RETRIES = 3
 _LOG_FIELDS = {
@@ -271,6 +271,37 @@ def release_holder(actor, asset, reason=''):
         locked.save()
         _log(actor, locked, 'RETURNED', from_holder=previous, from_location=locked.assigned_location,
              reason=reason)
+    return locked
+
+
+def retire_asset(actor, asset, reason, case=None):
+    """Retire an asset: clear the holder, keep the room, cancel pending handovers, log RETIRED once.
+
+    Lock order: Location row -> Asset -> pending handovers.
+    """
+    with transaction.atomic():
+        seen_room_id = (
+            Asset.objects.filter(pk=asset.pk).values_list('assigned_location_id', flat=True).first()
+        )
+        if seen_room_id:
+            list(Location.objects.select_for_update().filter(pk=seen_room_id))
+        locked = Asset.objects.select_for_update(of=('self',)).select_related('category').filter(pk=asset.pk).first()
+        if locked is None:
+            raise AssetError('Asset not found.', 404)
+        if locked.assigned_location_id != seen_room_id:
+            raise AssetError('Asset was moved by someone else; reload and retry.', 409)
+        if locked.status == 'RETIRED':
+            raise AssetError('Asset is already retired.', 400)
+        for handover in AssetHandover.objects.select_for_update().filter(asset=locked, status='PENDING'):
+            handover.status = 'CANCELLED'
+            handover.no_recipient_note = f'{handover.no_recipient_note} [cancelled: asset retired]'.strip()
+            handover.save()
+        previous = locked.assigned_to
+        locked.assigned_to = None
+        locked.status = 'RETIRED'
+        locked.save()
+        _log(actor, locked, 'RETIRED', from_holder=previous, from_location=locked.assigned_location,
+             reason=reason, case=case)
     return locked
 
 
