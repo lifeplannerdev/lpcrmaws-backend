@@ -340,3 +340,43 @@ class AssetServiceTests(TestCase):
             with self.assertRaises(AssetError) as ctx:
                 fn()
             self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_source_room_changed_between_read_and_lock_is_409(self):
+        a = self.bulk(5)
+        real = Location.objects.select_for_update
+
+        def racing(*args, **kwargs):
+            # simulate another move landing after the unlocked room read
+            Asset.objects.filter(pk=a.pk).update(assigned_location=self.room_b)
+            return real(*args, **kwargs)
+
+        before = self.logs().count()
+        with mock.patch.object(Location.objects, 'select_for_update', racing):
+            with self.assertRaises(AssetError) as ctx:
+                svc.move_asset(self.actor, a, Location.objects.create(
+                    name='Room C', company='LP', branch=self.b1))
+        self.assertEqual(ctx.exception.status_code, 409)
+        a.refresh_from_db()
+        # the simulated racer's update ran inside the aborted transaction and rolled back
+        self.assertEqual((a.quantity, a.assigned_location_id), (5, self.room_a.pk))
+        self.assertEqual(Asset.objects.filter(name='Chairs').count(), 1)
+        self.assertEqual(self.logs().count(), before)
+
+    def test_missing_target_location_is_404_and_no_log(self):
+        a = self.bulk(5)
+        gone = Location.objects.create(name='Gone', company='LP')
+        stale = Location.objects.get(pk=gone.pk)
+        gone.delete()
+        before = self.logs().count()
+        with self.assertRaises(AssetError) as ctx:
+            svc.move_asset(self.actor, a, stale)
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(self.logs().count(), before)
+        a.refresh_from_db()
+        self.assertEqual(a.assigned_location_id, self.room_a.pk)
+
+    def test_pooled_asset_moves_locking_only_target_room(self):
+        p = svc.create_asset(self.actor, name='P', company='LP', category=self.bulk_cat,
+                             quantity=2, status='IN_POOL')
+        res = svc.move_asset(self.actor, p, self.room_a)
+        self.assertEqual(res.assigned_location_id, self.room_a.pk)

@@ -159,14 +159,26 @@ def move_asset(actor, asset, to_location, quantity=None, reason=''):
         raise AssetError('Quantity must be a whole number.', 400)
 
     with transaction.atomic():
-        # Serialize moves into a room, then lock source, then the merge target.
-        to_location = Location.objects.select_for_update().get(pk=to_location.pk)
+        # Lock source room and target room in pk order so opposite moves cannot
+        # cross-deadlock. The unlocked read only tells us which room row to lock.
+        seen_room_id = (
+            Asset.objects.filter(pk=asset.pk).values_list('assigned_location_id', flat=True).first()
+        )
+        room_ids = {to_location.pk}
+        if seen_room_id:
+            room_ids.add(seen_room_id)
+        rooms = {r.pk: r for r in Location.objects.select_for_update().filter(pk__in=room_ids).order_by('pk')}
+        if to_location.pk not in rooms:
+            raise AssetError('Target room not found.', 404)
+        to_location = rooms[to_location.pk]
         src = (
             Asset.objects.select_for_update(of=('self',)).select_related('category')
             .filter(pk=asset.pk).first()
         )
         if src is None:
             raise AssetError('Asset not found.', 404)
+        if src.assigned_location_id != seen_room_id:
+            raise AssetError('Asset was moved by someone else; reload and retry.', 409)
         target = None
         if _is_bulk(src):
             target = (
