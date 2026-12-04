@@ -328,3 +328,30 @@ class AssetHandoverTests(TestCase):
         h2.refresh_from_db()
         self.assertEqual((n, h1.status, h2.status), (1, 'CANCELLED', 'EXPIRED'))
         self.assertIn('asset deleted', h1.no_recipient_note)
+
+    def test_release_assets_of_user_unexpected_error_does_not_stop_others(self):
+        a1 = self.unit()
+        a2 = self.unit()
+        real = hs.resolve_fallback
+
+        def flaky(actor, asset, *a, **kw):
+            if asset.pk == a1.pk:
+                raise RuntimeError('boom')
+            return real(actor, asset, *a, **kw)
+
+        with mock.patch.object(hs, 'resolve_fallback', flaky):
+            with self.assertLogs('hr.asset_handover_services', 'ERROR'):
+                n = hs.release_assets_of_user(self.actor, self.holder, 'left')
+        a1.refresh_from_db()
+        a2.refresh_from_db()
+        self.assertEqual(n, 1)
+        self.assertEqual(a1.assigned_to_id, self.holder.pk)
+        self.assertEqual(a2.assigned_to_id, self.manager.pk)
+
+    def test_release_assets_of_user_cancel_error_does_not_stop_release(self):
+        a1 = self.unit()
+        self.pending(self.unit())
+        with mock.patch.object(hs, '_cancel_with_note', side_effect=RuntimeError('boom')):
+            with self.assertLogs('hr.asset_handover_services', 'ERROR'):
+                n = hs.release_assets_of_user(self.actor, self.holder, 'left')
+        self.assertEqual(n, 2)

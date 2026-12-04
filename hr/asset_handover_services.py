@@ -7,7 +7,7 @@ import logging
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import DatabaseError, transaction
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -285,16 +285,16 @@ def expire_pending(now=None):
             logger.warning('Handover %s not expired: %s', pk, exc.message)
             if exc.status_code == 400:
                 _safe_cancel(pk, exc.message)
-        except DatabaseError:
-            logger.warning('Handover %s not expired: database error', pk, exc_info=True)
+        except Exception:
+            logger.exception('Handover %s not expired: unexpected error', pk)
     return expired
 
 
 def _safe_cancel(pk, why):
     try:
         _cancel_with_note(pk, why)
-    except DatabaseError:
-        logger.warning('Handover %s could not be cancelled', pk, exc_info=True)
+    except Exception:
+        logger.exception('Handover %s could not be cancelled', pk)
 
 
 def _expire_one(pk):
@@ -346,8 +346,8 @@ def release_assets_of_user(actor, user, reason, case=None):
     for pk in list(pending):
         try:
             _cancel_with_note(pk, f'{user} left')
-        except DatabaseError:
-            logger.warning('Handover %s could not be cancelled', pk, exc_info=True)
+        except Exception:
+            logger.exception('Handover %s could not be cancelled', pk)
     released = 0
     for asset in list(Asset.objects.filter(assigned_to=user).order_by('pk')):
         try:
@@ -355,7 +355,6 @@ def release_assets_of_user(actor, user, reason, case=None):
             released += 1
         except AssetError as exc:
             logger.warning('Asset %s not released from user %s: %s', asset.pk, user.pk, exc.message)
-        except DatabaseError:
-            logger.warning('Asset %s not released from user %s: database error', asset.pk, user.pk,
-                           exc_info=True)
+        except Exception:
+            logger.exception('Asset %s not released from user %s: unexpected error', asset.pk, user.pk)
     return released
