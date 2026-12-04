@@ -86,7 +86,8 @@ class HasAssetEditPermission(BasePermission):
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
-        return has_dynamic_permission(request.user, 'assets:edit_any') or                has_dynamic_permission(request.user, 'assets:edit_tenant')
+        return has_dynamic_permission(request.user, 'assets:edit_any') or \
+               has_dynamic_permission(request.user, 'assets:edit_tenant')
 
 
 class HasHandoverPermission(BasePermission):

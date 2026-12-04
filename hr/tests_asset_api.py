@@ -277,3 +277,35 @@ class AssetApiTests(APITestCase):
         self.assertEqual(AssetLog.objects.filter(asset=a).first().action, 'RETURNED')
         with self.assertRaises(svc.AssetError):
             svc.release_holder(self.admin, a)
+
+    # ---- bad query input
+    def test_bad_query_params_are_400(self):
+        urls = [
+            '/api/floors/?branch=', '/api/locations/?branch_id=', '/api/locations/?floor_id=',
+            '/api/assets/?assigned_to=', '/api/assets/?location_id=', '/api/assets/?cabin_id=',
+            '/api/assets/?category_id=', '/api/asset-handovers/?asset=',
+            '/api/asset-log/?asset=', '/api/asset-log/?location=', '/api/asset-log/?holder=',
+        ]
+        for url in urls:
+            if url.endswith('='):
+                for bad in ('abc', '1.5', '-1', '\u00b2', '\u0663'):
+                    r = self.client.get(url + bad)
+                    self.assertEqual(r.status_code, 400, url + bad)
+                self.assertEqual(self.client.get(url + '1').status_code, 200, url)
+        for url in ('/api/assets/?status=BOGUS', '/api/asset-handovers/?status=BOGUS',
+                    '/api/asset-log/?action=BOGUS'):
+            self.assertEqual(self.client.get(url).status_code, 400, url)
+        self.assertEqual(self.client.get('/api/assets/?status=IN_USE').status_code, 200)
+        self.assertEqual(self.client.get('/api/asset-log/?action=MOVED').status_code, 200)
+
+    def test_log_invalid_dates_are_400(self):
+        for q in ('date_from=2026-02-30', 'date_to=2026-02-30', 'date_from=nope', 'date_to=nope',
+                  'date_from=2026-13-01'):
+            self.assertEqual(self.client.get('/api/asset-log/?' + q).status_code, 400, q)
+        self.assertEqual(self.client.get('/api/asset-log/?date_from=2026-02-28').status_code, 200)
+
+    def test_user_without_asset_permissions_gets_403(self):
+        nobody = User.objects.create_user(username='api_nobody', password='Password123!', company='LP', permissions=[])
+        self.client.force_authenticate(nobody)
+        for url in ('/api/assets/', '/api/floors/', '/api/asset-log/'):
+            self.assertEqual(self.client.get(url).status_code, 403, url)

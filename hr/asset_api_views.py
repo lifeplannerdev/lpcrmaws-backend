@@ -6,6 +6,8 @@ logged. Company isolation comes first (see hr.asset_scope); objects of another c
 commits CANCELLED and then raises AssetError 409 after its own atomic block.
 (ATOMIC_REQUESTS is not enabled in the project settings.)
 """
+import re
+
 from django.core.exceptions import ObjectDoesNotExist, ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
@@ -59,6 +61,25 @@ class AssetApiErrorsMixin:
         return super().handle_exception(exc)
 
 
+def parse_int_param(request, name):
+    """Read an optional integer id query param; anything but ASCII digits is a 400."""
+    raw = request.query_params.get(name) if hasattr(request, 'query_params') else request.GET.get(name)
+    if raw in (None, ''):
+        return None
+    if not re.fullmatch(r'[0-9]+', raw):
+        raise serializers.ValidationError({name: 'Must be an integer id.'})
+    return int(raw)
+
+
+def parse_choice_param(request, name, choices):
+    raw = request.query_params.get(name) if hasattr(request, 'query_params') else request.GET.get(name)
+    if not raw:
+        return None
+    if raw not in {code for code, _ in choices}:
+        raise serializers.ValidationError({name: 'Unknown value.'})
+    return raw
+
+
 def scoped_assets(request):
     return scope_to_company(Asset.objects.all(), request.user)
 
@@ -77,8 +98,8 @@ class FloorViewSet(AssetApiErrorsMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         qs = scope_to_company(super().get_queryset(), self.request.user, field='branch__company')
         qs = apply_company_param(qs, self.request, field='branch__company')
-        branch = self.request.query_params.get('branch')
-        if branch:
+        branch = parse_int_param(self.request, 'branch')
+        if branch is not None:
             qs = qs.filter(branch_id=branch)
         return qs
 
@@ -92,11 +113,11 @@ class LocationViewSet(AssetApiErrorsMixin, viewsets.ModelViewSet):
         qs = scope_to_company(super().get_queryset(), self.request.user)
         qs = qs.select_related('branch', 'floor', 'floor__branch', 'assigned_to')
         qs = apply_company_param(qs, self.request)
-        branch_id = self.request.query_params.get('branch_id')
-        if branch_id:
+        branch_id = parse_int_param(self.request, 'branch_id')
+        if branch_id is not None:
             qs = qs.filter(branch_id=branch_id)
-        floor_id = self.request.query_params.get('floor_id')
-        if floor_id:
+        floor_id = parse_int_param(self.request, 'floor_id')
+        if floor_id is not None:
             qs = qs.filter(floor_id=floor_id)
         return qs
 
@@ -220,23 +241,25 @@ class AssetListCreateAPI(AssetApiErrorsMixin, APIView):
 
         assets = apply_company_param(assets, request)
 
-        assigned_to = request.GET.get("assigned_to")
-        if assigned_to:
+        assigned_to = parse_int_param(request, "assigned_to")
+        if assigned_to is not None:
             assets = assets.filter(assigned_to_id=assigned_to)
 
         general_only = request.GET.get("general_only")
         if general_only and general_only.lower() in ('true', '1'):
             assets = assets.filter(assigned_to__isnull=True)
 
-        location_id = request.GET.get("location_id") or request.GET.get("cabin_id")
-        if location_id:
+        location_id = parse_int_param(request, "location_id")
+        if location_id is None:
+            location_id = parse_int_param(request, "cabin_id")
+        if location_id is not None:
             assets = assets.filter(assigned_location_id=location_id)
 
-        category_id = request.GET.get("category_id")
-        if category_id:
+        category_id = parse_int_param(request, "category_id")
+        if category_id is not None:
             assets = assets.filter(category_id=category_id)
 
-        status_filter = request.GET.get("status")
+        status_filter = parse_choice_param(request, "status", Asset.STATUS_CHOICES)
         if status_filter:
             assets = assets.filter(status=status_filter)
         if request.GET.get("pool", "").lower() in ('true', '1'):
@@ -369,11 +392,11 @@ class AssetHandoverListCreateAPI(AssetApiErrorsMixin, generics.ListCreateAPIView
         qs = apply_company_param(_scoped_handovers(self.request), self.request)
         if not has_dynamic_permission(user, 'assets:handover'):
             qs = qs.filter(Q(to_holder=user) | Q(initiated_by=user))
-        status_filter = self.request.query_params.get('status')
+        status_filter = parse_choice_param(self.request, 'status', AssetHandover.STATUS_CHOICES)
         if status_filter:
             qs = qs.filter(status=status_filter)
-        asset = self.request.query_params.get('asset')
-        if asset:
+        asset = parse_int_param(self.request, 'asset')
+        if asset is not None:
             qs = qs.filter(asset_id=asset)
         return qs
 
@@ -446,18 +469,25 @@ class AssetLogListAPI(AssetApiErrorsMixin, generics.ListAPIView):
             self.request.user,
         )
         qs = apply_company_param(qs, self.request)
-        if p.get('asset'):
-            qs = qs.filter(asset_id=p['asset'])
-        if p.get('location'):
-            qs = qs.filter(Q(from_location_id=p['location']) | Q(to_location_id=p['location']))
-        if p.get('holder'):
-            qs = qs.filter(Q(from_holder_id=p['holder']) | Q(to_holder_id=p['holder']))
-        if p.get('action'):
-            qs = qs.filter(action=p['action'])
+        asset = parse_int_param(self.request, 'asset')
+        if asset is not None:
+            qs = qs.filter(asset_id=asset)
+        location = parse_int_param(self.request, 'location')
+        if location is not None:
+            qs = qs.filter(Q(from_location_id=location) | Q(to_location_id=location))
+        holder = parse_int_param(self.request, 'holder')
+        if holder is not None:
+            qs = qs.filter(Q(from_holder_id=holder) | Q(to_holder_id=holder))
+        action_filter = parse_choice_param(self.request, 'action', AssetLog.ACTION_CHOICES)
+        if action_filter:
+            qs = qs.filter(action=action_filter)
         for param, lookup in (('date_from', 'created_at__date__gte'), ('date_to', 'created_at__date__lte')):
             if p.get(param):
-                value = parse_date(p[param])
+                try:
+                    value = parse_date(p[param])
+                except ValueError:
+                    value = None
                 if value is None:
-                    raise serializers.ValidationError({param: 'Use YYYY-MM-DD.'})
+                    raise serializers.ValidationError({param: 'Use a valid date as YYYY-MM-DD.'})
                 qs = qs.filter(**{lookup: value})
         return qs.order_by('-created_at', '-id')
