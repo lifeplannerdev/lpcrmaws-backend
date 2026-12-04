@@ -5,11 +5,29 @@ from django.conf import settings
 from django.db import migrations, models
 
 
+# Snapshot of the UNIT-tracked category names at the time of this migration.
+UNIT_TRACKED_NAMES = {
+    'ac', 'pc', 'laptop', 'monitor', 'ups', 'phone', 'ip phone', 'colour printer',
+    'printer', 'tv', 'projector', 'wifi router', 'router', 'web cam', 'webcam',
+    'amplifier', 'speaker', 'sub woofer', 'mic', 'keyboard', 'mouse', 'mobile', 'sim',
+}
+
+
+def _is_unit(name):
+    clean = ' '.join((name or '').strip().lower().split())
+    if clean in UNIT_TRACKED_NAMES or clean == 'mice':
+        return True
+    if clean.endswith('s') and clean[:-1] in UNIT_TRACKED_NAMES:
+        return True
+    if clean.endswith('es') and clean[:-2] in UNIT_TRACKED_NAMES:
+        return True
+    return False
+
+
 def backfill_tracking(apps, schema_editor):
-    from hr.models import AssetCategory as RealCategory
     Category = apps.get_model('hr', 'AssetCategory')
     for cat in Category.objects.all():
-        tracking = RealCategory(name=cat.name).get_tracking()
+        tracking = 'UNIT' if _is_unit(cat.name) else 'BULK'
         if cat.tracking != tracking:
             Category.objects.filter(pk=cat.pk).update(tracking=tracking)
 

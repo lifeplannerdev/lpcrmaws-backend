@@ -1,6 +1,9 @@
 from django.db import migrations
 
-from hr.asset_permission_defs import ASSET_PERMISSIONS
+ASSET_PERMISSIONS = [
+    ('assets:handover', 'Hand over assets between people and rooms'),
+    ('assets:view_log', 'View the asset activity log'),
+]
 
 
 def seed_permissions(apps, schema_editor):
