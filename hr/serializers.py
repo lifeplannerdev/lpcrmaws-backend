@@ -87,6 +87,8 @@ class LocationSerializer(serializers.ModelSerializer):
             company = attrs.get('company') or (inst.company if inst else None)
         if branch is not None and company and branch.company != company:
             raise serializers.ValidationError({'branch': 'This branch belongs to a different company.'})
+        if floor is not None and company and floor.branch.company != company:
+            raise serializers.ValidationError({'floor': 'Floor not found.'})
         return attrs
 
     def get_assigned_staff(self, obj):

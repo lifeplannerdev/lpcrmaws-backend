@@ -340,3 +340,22 @@ class AssetApiTests(APITestCase):
         h = hs.start_handover(self.admin, src, 4, to_location=self.room2)
         self.assertFalse(Asset.objects.filter(pk=src.pk).exists())
         self.assertTrue(AssetHandover.objects.filter(pk=h.pk, asset__isnull=True).exists())
+
+    def test_location_floor_must_belong_to_room_company(self):
+        flag_floor = Floor.objects.create(branch=self.flag_branch, name='Flag floor')
+        r = self.client.post('/api/locations/', {
+            'name': 'New room', 'company': 'LP', 'branch': self.branch.pk, 'floor': flag_floor.pk,
+        }, format='json')
+        self.assertEqual(r.status_code, 400, r.data)
+        r = self.client.post('/api/locations/', {
+            'name': 'No branch room', 'company': 'LP', 'floor': flag_floor.pk,
+        }, format='json')
+        self.assertEqual(r.status_code, 400, r.data)
+        self.assertIn('floor', r.data)
+        r = self.client.patch(f'/api/locations/{self.room.pk}/', {'floor': flag_floor.pk}, format='json')
+        self.assertEqual(r.status_code, 400, r.data)
+        self.assertIn('floor', r.data)
+        bare = Location.objects.create(name='Bare LP', company='LP')
+        r = self.client.patch(f'/api/locations/{bare.pk}/', {'floor': flag_floor.pk}, format='json')
+        self.assertEqual(r.status_code, 400, r.data)
+        self.assertIn('floor', r.data)
