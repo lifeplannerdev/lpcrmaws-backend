@@ -42,7 +42,7 @@ class AssetTieTests(CaseApiTestBase):
             response = self._resolve(case['id'], row['id'], **body)
             self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(self._post(case['id'], 'request-signoff').status_code, 200)
-        self._auth(self.successor)
+        self._auth(self.successor if successor else make_user('signer0', 'FDS', ['handover:signoff', 'handover:manage']))
         self.assertEqual(self._post(case['id'], 'signoff').status_code, 200)
         self._auth(self.manager)
         return case['id']
@@ -82,11 +82,11 @@ class AssetTieTests(CaseApiTestBase):
 
     def test_asset_row_without_holder_falls_back(self):
         asset = self._asset(holder=self.leaver)
-        self._asset_item(asset)
+        item = self._asset_item(asset)
         bare = self._asset(room=self.bare_room, holder=self.leaver)
-        self._asset_item(bare)
+        bare_item = self._asset_item(bare)
         bulk = self._asset(holder=None, category=self.bulk_cat, quantity=4)
-        self._asset_item(bulk)
+        bulk_item = self._asset_item(bulk)
         case = self._open()  # no successor
         for row in case['rows']:
             response = self._resolve(case['id'], row['id'], action='REASSIGN')
@@ -103,6 +103,15 @@ class AssetTieTests(CaseApiTestBase):
         self.assertIsNone(bare.assigned_to_id)
         self.assertEqual(bare.status, 'IN_POOL')
         self.assertEqual(AssetLog.objects.filter(case_id=case['id']).count(), 3)
+        bulk.refresh_from_db()
+        self.assertIsNone(bulk.assigned_to_id)
+        self.assertEqual(bulk.assigned_location_id, self.room.pk)
+        self.assertEqual(bulk.status, 'IN_USE')
+        self.assertEqual(bulk.quantity, 4)
+        for it, holder in ((item, self.space_mgr), (bare_item, self.leaver), (bulk_item, self.leaver)):
+            it.refresh_from_db()
+            self.assertEqual(it.status, 'TRANSFERRED')
+            self.assertEqual(it.holder_id, holder.pk)
 
     def test_non_asset_row_without_holder_still_errors(self):
         self._item(self.leaver, 'note')
@@ -131,19 +140,84 @@ class AssetTieTests(CaseApiTestBase):
         self.assertEqual(response.status_code, 400)
 
     def test_asset_error_rolls_back_whole_close(self):
-        asset = self._asset(holder=self.leaver)
-        item = self._asset_item(asset)
         plain = self._item(self.leaver, 'plain')
+        good = self._asset(holder=self.leaver)
+        good_item = self._asset_item(good)
+        bad = self._asset(holder=self.leaver)
+        bad_item = self._asset_item(bad)  # last row: fails after the earlier rows were processed
         case_id = self._signed_case(
-            [{'action': 'REASSIGN', 'new_holder': self.successor.id}] * 2, successor=self.successor)
-        Asset.objects.filter(pk=asset.pk).update(status='RETIRED')
+            [{'action': 'REASSIGN', 'new_holder': self.successor.id}] * 3, successor=self.successor)
+        Asset.objects.filter(pk=bad.pk).update(company='LP')  # recipient now in a different company
         response = self._post(case_id, 'close')
         self.assertEqual(response.status_code, 409, response.content)
+        for it in (plain, good_item, bad_item):
+            it.refresh_from_db()
+            self.assertEqual(it.status, 'ACTIVE')
+            self.assertEqual(it.holder_id, self.leaver.pk)
+        good.refresh_from_db()
+        self.assertEqual(good.assigned_to_id, self.leaver.pk)
+        self.assertFalse(AssetLog.objects.filter(case_id=case_id).exists())
+
+    def test_leaver_space_manager_asset_goes_to_pool_on_close(self):
+        room = Location.objects.create(name='Own', company='FDS', branch=self.branch, assigned_to=self.leaver)
+        asset = self._asset(room=room, holder=self.leaver)
+        self._asset_item(asset)
+        case_id = self._signed_case([{'action': 'REASSIGN'}])
+        response = self._post(case_id, 'close')
+        self.assertEqual(response.status_code, 200, response.content)
+        asset.refresh_from_db()
+        self.assertIsNone(asset.assigned_to_id)
+        self.assertEqual(asset.status, 'IN_POOL')
+
+    def test_leaver_space_manager_asset_goes_to_pool_on_deactivation(self):
+        room = Location.objects.create(name='Own', company='FDS', branch=self.branch, assigned_to=self.leaver)
+        asset = self._asset(room=room, holder=self.leaver)
+        self.assertEqual(hs.release_assets_of_user(self.manager, self.leaver, 'Employee left'), 1)
+        asset.refresh_from_db()
+        self.assertIsNone(asset.assigned_to_id)
+        self.assertEqual(asset.status, 'IN_POOL')
+
+    def test_already_retired_asset_row_is_skipped_but_item_bookkept(self):
+        asset = self._asset(holder=self.leaver)
+        item = self._asset_item(asset)
+        case_id = self._signed_case([{'action': 'RETIRE'}], successor=self.successor)
+        svc.retire_asset(self.manager, asset, 'Broken')
+        logs = AssetLog.objects.filter(asset=asset).count()
+        response = self._post(case_id, 'close')
+        self.assertEqual(response.status_code, 200, response.content)
         item.refresh_from_db()
-        plain.refresh_from_db()
+        self.assertEqual(item.status, 'RETIRED')
+        self.assertEqual(AssetLog.objects.filter(asset=asset).count(), logs)
+        with self.assertRaises(svc.AssetError) as ctx:
+            svc.retire_asset(self.manager, asset, 'again')
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def _accepted_by_other_mid_exit(self, action):
+        asset = self._asset(holder=self.leaver)
+        item = self._asset_item(asset)
+        body = {'action': 'RETIRE'} if action == 'RETIRE' else {'action': 'REASSIGN'}
+        case_id = self._signed_case([body])
+        other = make_user('bob', 'FDS')
+        ho = hs.start_handover(self.manager, asset, 1, to_holder=other)
+        hs.accept_handover(other, ho)
+        logs = AssetLog.objects.count()
+        response = self._post(case_id, 'close')
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertIn('held by someone else', str(response.json()))
+        from .models import HandoverCase
+        self.assertEqual(HandoverCase.objects.get(pk=case_id).status, 'AWAITING_SIGNOFF')
+        self.assertEqual(AssetLog.objects.count(), logs)
+        asset.refresh_from_db()
+        item.refresh_from_db()
+        self.assertEqual(asset.assigned_to_id, other.pk)
+        self.assertNotEqual(asset.status, 'RETIRED')
         self.assertEqual(item.status, 'ACTIVE')
-        self.assertEqual(plain.status, 'ACTIVE')
-        self.assertEqual(plain.holder_id, self.leaver.pk)
+
+    def test_asset_accepted_by_other_mid_exit_blocks_close_fallback_row(self):
+        self._accepted_by_other_mid_exit('REASSIGN')
+
+    def test_asset_accepted_by_other_mid_exit_blocks_close_retire_row(self):
+        self._accepted_by_other_mid_exit('RETIRE')
 
     def test_user_deactivation_releases_assets_to_fallback(self):
         asset = self._asset(holder=self.leaver)

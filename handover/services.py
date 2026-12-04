@@ -2,7 +2,9 @@
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from hr.asset_handover_services import assign_to_holder, cancel_pending_for_asset, resolve_fallback
+from hr.asset_handover_services import (
+    _lock_rooms_and_asset, assign_to_holder, cancel_pending_for_asset, resolve_fallback,
+)
 from hr.asset_services import AssetError, _is_bulk, retire_asset
 from hr.models import Asset
 
@@ -185,6 +187,13 @@ def _move_asset(actor, case, row):
         asset = Asset.objects.select_related('category').filter(pk=asset_id).first()
         if asset is None:
             return None
+        _rooms, locked = _lock_rooms_and_asset(asset)
+        if locked.status == 'RETIRED':  # already done elsewhere: nothing to move, bookkeeping still applies
+            return None
+        if locked.assigned_to_id is not None and locked.assigned_to_id != case.leaver_id:
+            raise HandoverError(
+                f'Asset {locked.name} is now held by someone else; reload the case and re-resolve the row.', 409,
+            )
         if row.action == 'RETIRE':
             retire_asset(actor, asset, reason, case=case)
             return None
@@ -192,7 +201,7 @@ def _move_asset(actor, case, row):
             holder = assign_to_holder(actor, asset, row.new_holder, reason=reason, case=case).assigned_to
             cancel_pending_for_asset(asset_id, 'asset reassigned by exit handover')
             return holder
-        locked, _outcome = resolve_fallback(actor, asset, reason, case=case)
+        locked, _outcome = resolve_fallback(actor, asset, reason, case=case, exclude_user=case.leaver)
         cancel_pending_for_asset(asset_id, 'asset reassigned by exit handover')
         return locked.assigned_to
     except AssetError as exc:

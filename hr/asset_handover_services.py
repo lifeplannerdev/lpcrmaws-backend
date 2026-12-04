@@ -112,12 +112,16 @@ def return_to_pool(actor, asset, reason, case=None, handover=None, note=''):
     return locked
 
 
-def resolve_fallback(actor, asset, reason, case=None, handover=None, note=''):
-    """Named person is handled by callers; here: room's Space Manager, else pool."""
+def resolve_fallback(actor, asset, reason, case=None, handover=None, note='', exclude_user=None):
+    """Named person is handled by callers; here: room's Space Manager, else pool.
+
+    A Space Manager equal to exclude_user (e.g. the leaver) counts as unavailable.
+    """
     with transaction.atomic():
         room, locked = _lock_room_and_asset(asset)
         manager = room.assigned_to if room is not None else None
-        if manager is not None and manager.is_active and manager.company == locked.company:
+        if (manager is not None and manager.is_active and manager.company == locked.company
+                and (exclude_user is None or manager.pk != exclude_user.pk)):
             if _is_bulk(locked):
                 if locked.status == 'RETIRED':
                     raise AssetError('Retired assets cannot be reassigned.', 400)
@@ -342,7 +346,7 @@ def release_assets_of_user(actor, user, reason, case=None):
     released = 0
     for asset in list(Asset.objects.filter(assigned_to=user).order_by('pk')):
         try:
-            resolve_fallback(actor, asset, reason, case=case)
+            resolve_fallback(actor, asset, reason, case=case, exclude_user=user)
             released += 1
         except AssetError as exc:
             logger.warning('Asset %s not released from user %s: %s', asset.pk, user.pk, exc.message)
