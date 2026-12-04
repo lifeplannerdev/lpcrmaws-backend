@@ -251,6 +251,29 @@ def move_asset(actor, asset, to_location, quantity=None, reason=''):
     return result
 
 
+def release_holder(actor, asset, reason=''):
+    """Clear the person holding an asset while it stays in its room (logged as RETURNED)."""
+    with transaction.atomic():
+        seen_room_id = (
+            Asset.objects.filter(pk=asset.pk).values_list('assigned_location_id', flat=True).first()
+        )
+        if seen_room_id:
+            list(Location.objects.select_for_update().filter(pk=seen_room_id))
+        locked = Asset.objects.select_for_update(of=('self',)).select_related('category').filter(pk=asset.pk).first()
+        if locked is None:
+            raise AssetError('Asset not found.', 404)
+        if locked.assigned_location_id != seen_room_id:
+            raise AssetError('Asset was moved by someone else; reload and retry.', 409)
+        if locked.assigned_to_id is None:
+            raise AssetError('Asset has no holder to clear.', 400)
+        previous = locked.assigned_to
+        locked.assigned_to = None
+        locked.save()
+        _log(actor, locked, 'RETURNED', from_holder=previous, from_location=locked.assigned_location,
+             reason=reason)
+    return locked
+
+
 def delete_location_guard(location):
     if Asset.objects.filter(assigned_location=location).exists():
         raise AssetError('This space still holds assets; move or remove them first.', 409)

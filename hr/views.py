@@ -9,15 +9,13 @@ from accounts.permissions import has_dynamic_permission, HasPermission
 from accounts.mixins import CompanyFilterMixin
 from django.utils import timezone
 from datetime import timedelta
-from .models import Penalty, PenaltyType, AttendanceDocument, Candidate, Asset, Location, AssetCategory, DocumentDetail
+from .models import Penalty, PenaltyType, AttendanceDocument, Candidate, AssetCategory, DocumentDetail
 from .serializers import (
     PenaltySerializer, 
     PenaltyTypeSerializer,
     AttendanceDocumentSerializer, 
     StaffSerializer,
     CandidateSerializer,
-    AssetSerializer,
-    LocationSerializer,
     AssetCategorySerializer,
     BranchSerializer,
     DocumentDetailSerializer
@@ -42,44 +40,6 @@ class BranchViewSet(viewsets.ModelViewSet):
         if company:
             qs = qs.filter(company=company)
         return qs
-
-class LocationViewSet(viewsets.ModelViewSet):
-    queryset = Location.objects.all()
-    serializer_class = LocationSerializer
-    permission_classes = [HasAssetPermission]
-
-    def get_queryset(self):
-        qs = super().get_queryset().select_related('branch', 'assigned_to')
-        company = self.request.query_params.get('company')
-        if company:
-            qs = qs.filter(company=company)
-        branch_id = self.request.query_params.get('branch_id')
-        if branch_id:
-            qs = qs.filter(branch_id=branch_id)
-        return qs
-
-    @action(detail=False, methods=['get'])
-    def summary(self, request):
-        qs = self.get_queryset().prefetch_related('assets__category')
-        summary_data = []
-        for loc in qs:
-            all_assets = list(loc.assets.all())
-            category_counts = {}
-            for asset in all_assets:
-                cat_name = asset.category.name if asset.category else 'Uncategorized'
-                category_counts[cat_name] = category_counts.get(cat_name, 0) + 1
-            
-            general_assets_count = sum(1 for a in all_assets if a.assigned_to_id is None)
-            summary_data.append({
-                "id": loc.id,
-                "name": loc.name,
-                "company": loc.company,
-                "branch_id": loc.branch_id,
-                "asset_counts": category_counts,
-                "total_assets": len(all_assets),
-                "general_assets_count": general_assets_count,
-            })
-        return Response(summary_data)
 
 class AssetCategoryViewSet(viewsets.ModelViewSet):
     queryset = AssetCategory.objects.all()
@@ -430,102 +390,6 @@ class CandidateDetailAPI(APIView):
         candidate.delete()
         return Response(status=204)
 
-
-# ASSET APIs
-class AssetListCreateAPI(APIView):
-    permission_classes = [HasAssetPermission]
-
-    def get(self, request):
-        assets = Asset.objects.all().select_related(
-            'category', 'assigned_to', 'assigned_location', 'assigned_location__branch', 'assigned_location__assigned_to', 'branch'
-        )
-        
-        if not (has_dynamic_permission(request.user, 'assets:read_any') or 
-                has_dynamic_permission(request.user, 'assets:read_tenant')):
-            assets = assets.filter(assigned_to=request.user)
-
-        company = request.GET.get("company")
-        if company:
-            assets = assets.filter(company=company)
-            
-        assigned_to = request.GET.get("assigned_to")
-        if assigned_to:
-            assets = assets.filter(assigned_to_id=assigned_to)
-
-        general_only = request.GET.get("general_only")
-        if general_only and general_only.lower() in ('true', '1'):
-            assets = assets.filter(assigned_to__isnull=True)
-
-        location_id = request.GET.get("location_id") or request.GET.get("cabin_id")
-        if location_id:
-            assets = assets.filter(assigned_location_id=location_id)
-
-        category_id = request.GET.get("category_id")
-        if category_id:
-            assets = assets.filter(category_id=category_id)
-
-        search = request.GET.get("search")
-        if search:
-            assets = assets.filter(
-                Q(name__icontains=search) |
-                Q(serial_number__icontains=search) |
-                Q(category__name__icontains=search) |
-                Q(provider__icontains=search)
-            )
-
-        serializer = AssetSerializer(assets, many=True, context={'request': request})
-        return Response({
-            "count": assets.count(),
-            "results": serializer.data
-        })
-
-    def post(self, request):
-        serializer = AssetSerializer(data=request.data, context={'request': request})
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
-class AssetDetailAPI(APIView):
-    permission_classes = [HasAssetPermission]
-
-    def get(self, request, pk):
-        try:
-            asset = Asset.objects.select_related(
-                'category', 'assigned_to', 'assigned_location', 'assigned_location__branch', 'assigned_location__assigned_to', 'branch'
-            ).get(pk=pk)
-        except Asset.DoesNotExist:
-            return Response({"error": "Asset not found"}, status=status.HTTP_404_NOT_FOUND)
-            
-        if not (has_dynamic_permission(request.user, 'assets:read_any') or 
-                has_dynamic_permission(request.user, 'assets:read_tenant')):
-            if asset.assigned_to != request.user:
-                return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
-                
-        serializer = AssetSerializer(asset, context={'request': request})
-        return Response(serializer.data)
-
-    def put(self, request, pk):
-        try:
-            asset = Asset.objects.get(pk=pk)
-        except Asset.DoesNotExist:
-            return Response({"error": "Asset not found"}, status=status.HTTP_404_NOT_FOUND)
-
-        serializer = AssetSerializer(asset, data=request.data, partial=True, context={'request': request})
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-    def delete(self, request, pk):
-        try:
-            asset = Asset.objects.get(pk=pk)
-        except Asset.DoesNotExist:
-            return Response({"error": "Asset not found"}, status=status.HTTP_404_NOT_FOUND)
-
-        asset.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
 
 class DocumentDetailViewSet(CompanyFilterMixin, viewsets.ModelViewSet):
     queryset = DocumentDetail.objects.all()
