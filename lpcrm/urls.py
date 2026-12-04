@@ -38,6 +38,7 @@ urlpatterns = [
     path('api/', include('notifications.urls')),
     path('api/', include('credentials.urls')),
     path('api/feeds/', include('feeds.urls')),
+    path('api/handover/', include('handover.urls')),
     path('api/students/', include('students.urls')),
     path('api/fds/', include('fds.urls')),
     path('api/mail/', include('mailcenter.urls')),

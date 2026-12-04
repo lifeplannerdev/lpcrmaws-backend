@@ -1,6 +1,10 @@
 from django.db.models import Q
 from rest_framework import serializers
-from .models import Penalty, PenaltyType, AttendanceDocument, Candidate, Asset, Location, AssetCategory, Branch, DocumentDetail
+from .models import (
+    Penalty, PenaltyType, AttendanceDocument, Candidate, Asset, Location, AssetCategory, Branch,
+    DocumentDetail, Floor, AssetLog, AssetHandover,
+)
+from .asset_scope import is_all_company
 from django.contrib.auth import get_user_model
 
 User = get_user_model()
@@ -29,6 +33,21 @@ class BranchSerializer(serializers.ModelSerializer):
         model = Branch
         fields = '__all__'
 
+
+class FloorSerializer(serializers.ModelSerializer):
+    branch_details = BranchSerializer(source='branch', read_only=True)
+
+    class Meta:
+        model = Floor
+        fields = ['id', 'branch', 'branch_details', 'name', 'level', 'created_at']
+        read_only_fields = ['created_at']
+
+    def validate_branch(self, branch):
+        request = self.context.get('request')
+        if request is not None and not is_all_company(request.user) and branch.company != request.user.company:
+            raise serializers.ValidationError('Branch not found.')
+        return branch
+
 def _get_attachment_url(attachment_field, request=None):
     if not attachment_field:
         return None
@@ -42,6 +61,7 @@ def _get_attachment_url(attachment_field, request=None):
 
 class LocationSerializer(serializers.ModelSerializer):
     branch_details = BranchSerializer(source='branch', read_only=True)
+    floor_details = FloorSerializer(source='floor', read_only=True)
     assigned_to_details = UserMinimalSerializer(source='assigned_to', read_only=True)
     assigned_staff = serializers.SerializerMethodField(read_only=True)
     assigned_assets = serializers.SerializerMethodField(read_only=True)
@@ -51,6 +71,25 @@ class LocationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Location
         fields = '__all__'
+
+    def validate(self, attrs):
+        inst = self.instance
+        branch = attrs['branch'] if 'branch' in attrs else getattr(inst, 'branch', None)
+        floor = attrs['floor'] if 'floor' in attrs else getattr(inst, 'floor', None)
+        if branch is not None and floor is not None and floor.branch_id != branch.pk:
+            raise serializers.ValidationError({'floor': 'This floor belongs to a different branch.'})
+        request = self.context.get('request')
+        if request is not None and not is_all_company(request.user):
+            company = attrs.get('company') or (inst.company if inst else request.user.company)
+            if company != request.user.company:
+                raise serializers.ValidationError({'company': 'You cannot manage spaces of another company.'})
+        else:
+            company = attrs.get('company') or (inst.company if inst else None)
+        if branch is not None and company and branch.company != company:
+            raise serializers.ValidationError({'branch': 'This branch belongs to a different company.'})
+        if floor is not None and company and floor.branch.company != company:
+            raise serializers.ValidationError({'floor': 'Floor not found.'})
+        return attrs
 
     def get_assigned_staff(self, obj):
         obj_name_clean = (obj.name or '').strip()
@@ -220,7 +259,8 @@ class AssetCategorySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = AssetCategory
-        fields = ['id', 'name', 'classification', 'created_at']
+        fields = ['id', 'name', 'classification', 'tracking', 'created_at']
+        read_only_fields = ['tracking']
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -243,8 +283,10 @@ class AssetSerializer(serializers.ModelSerializer):
             'id', 'name', 'category', 'category_details', 'classification', 'serial_number', 'company',
             'primary_sim', 'primary_sim_details', 'secondary_sim', 'secondary_sim_details', 'provider',
             'assigned_to', 'assigned_to_details', 'assigned_location', 'assigned_location_details',
-            'branch', 'branch_details', 'attachment', 'attachment_url', 'purchase_date', 'notes', 'created_at', 'updated_at'
+            'branch', 'branch_details', 'attachment', 'attachment_url', 'purchase_date', 'notes', 'created_at', 'updated_at',
+            'quantity', 'asset_tag', 'status', 'verify_note',
         ]
+        read_only_fields = ['asset_tag']
 
     def get_attachment_url(self, obj):
         return _get_attachment_url(obj.attachment, self.context.get('request'))
@@ -268,6 +310,58 @@ class AssetSerializer(serializers.ModelSerializer):
                 "provider": obj.secondary_sim.provider
             }
         return None
+
+def _display_name(user):
+    if user is None:
+        return None
+    full = f"{user.first_name or ''} {user.last_name or ''}".strip()
+    return full or user.username
+
+
+class _NamedRelationsMixin(serializers.ModelSerializer):
+    """Adds a read-only `<field>_name` key for each relation listed in `name_fields`."""
+    name_fields = ()
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        for field in self.name_fields:
+            related = getattr(instance, field)
+            if related is None:
+                data[f'{field}_name'] = None
+            elif hasattr(related, 'username'):
+                data[f'{field}_name'] = _display_name(related)
+            else:
+                data[f'{field}_name'] = related.name
+        return data
+
+
+class AssetLogSerializer(_NamedRelationsMixin):
+    name_fields = ('actor', 'from_location', 'to_location', 'from_holder', 'to_holder')
+
+    class Meta:
+        model = AssetLog
+        fields = [
+            'id', 'asset', 'company', 'asset_label', 'action', 'quantity',
+            'from_location', 'to_location', 'from_holder', 'to_holder',
+            'reason', 'note', 'actor', 'handover', 'case', 'created_at',
+        ]
+        read_only_fields = fields
+
+
+class AssetHandoverSerializer(_NamedRelationsMixin):
+    name_fields = ('asset', 'from_holder', 'from_location', 'to_holder', 'to_location',
+                   'initiated_by', 'accepted_by')
+
+    class Meta:
+        model = AssetHandover
+        fields = [
+            'id', 'asset', 'company', 'quantity', 'from_holder', 'from_location',
+            'to_holder', 'to_location', 'status', 'no_recipient_reason', 'no_recipient_note',
+            'fallback', 'initiated_by', 'accepted_by', 'expires_at', 'case',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
 
 class PenaltyTypeSerializer(serializers.ModelSerializer):
     class Meta:

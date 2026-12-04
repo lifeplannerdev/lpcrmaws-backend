@@ -15,6 +15,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.db.models import Q
 
 from .services import PermissionService
+from hr.asset_handover_services import release_assets_of_user
 
 from .serializers import (
     StaffListSerializer,
@@ -344,7 +345,12 @@ class StaffUpdateView(generics.UpdateAPIView):
         serializer = self.get_serializer(instance, data=request.data, partial=partial)
 
         serializer.is_valid(raise_exception=True)
+        was_active = instance.is_active
         self.perform_update(serializer)
+        instance.refresh_from_db(fields=['is_active'])
+        if was_active and not instance.is_active:
+            # Employee left outside an exit handover case: their assets go to the Space Manager or the pool.
+            release_assets_of_user(request.user, instance, 'Employee left')
 
         # Handle branch update for trainers
         if 'branch_id' in request.data:

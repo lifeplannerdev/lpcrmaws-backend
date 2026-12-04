@@ -1,7 +1,19 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
-from .views import (
+from .asset_api_views import (
+    AssetAdjustQuantityAPI,
+    AssetDetailAPI,
+    AssetHandoverAcceptAPI,
+    AssetHandoverCancelAPI,
+    AssetHandoverListCreateAPI,
+    AssetHandoverRejectAPI,
+    AssetListCreateAPI,
+    AssetLogListAPI,
+    AssetMoveAPI,
+    FloorViewSet,
     LocationViewSet,
+)
+from .views import (
     AssetCategoryViewSet,
     BranchViewSet,
     PenaltyListCreateAPI, 
@@ -12,8 +24,6 @@ from .views import (
     StaffDetailAPI,
     CandidateListCreateAPI,
     CandidateDetailAPI,
-    AssetListCreateAPI,
-    AssetDetailAPI,
     DocumentDetailViewSet,
     PenaltyTypeViewSet,
 )
@@ -21,6 +31,7 @@ from .views import (
 router = DefaultRouter()
 router.register(r'locations', LocationViewSet, basename='location')
 router.register(r'cabins', LocationViewSet, basename='cabin')
+router.register(r'floors', FloorViewSet, basename='floor')
 router.register(r'asset-categories', AssetCategoryViewSet, basename='asset-category')
 router.register(r'hr-branches', BranchViewSet, basename='hr-branch')
 router.register(r'documents', DocumentDetailViewSet, basename='document')
@@ -38,4 +49,11 @@ urlpatterns = [
     path('candidates/<int:pk>/', CandidateDetailAPI.as_view(), name='candidate-detail'),
     path('assets/', AssetListCreateAPI.as_view(), name='asset-list-create'),
     path('assets/<int:pk>/', AssetDetailAPI.as_view(), name='asset-detail'),
+    path('assets/<int:pk>/move/', AssetMoveAPI.as_view(), name='asset-move'),
+    path('assets/<int:pk>/adjust-quantity/', AssetAdjustQuantityAPI.as_view(), name='asset-adjust-quantity'),
+    path('asset-handovers/', AssetHandoverListCreateAPI.as_view(), name='asset-handover-list-create'),
+    path('asset-handovers/<int:pk>/accept/', AssetHandoverAcceptAPI.as_view(), name='asset-handover-accept'),
+    path('asset-handovers/<int:pk>/reject/', AssetHandoverRejectAPI.as_view(), name='asset-handover-reject'),
+    path('asset-handovers/<int:pk>/cancel/', AssetHandoverCancelAPI.as_view(), name='asset-handover-cancel'),
+    path('asset-log/', AssetLogListAPI.as_view(), name='asset-log'),
 ]
