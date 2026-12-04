@@ -5,9 +5,8 @@ changes with select_for_update(), and writes exactly one AssetLog row via _log()
 """
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Q
 
-from hr.models import Asset, AssetLog
+from hr.models import Asset, AssetLog, Location
 
 TAG_RETRIES = 3
 _LOG_FIELDS = {
@@ -82,9 +81,32 @@ def create_asset(actor, log_action='CREATED', **data):
     return asset
 
 
+EDITABLE_FIELDS = (
+    'name', 'serial_number', 'category', 'provider', 'primary_sim', 'secondary_sim',
+    'purchase_date', 'notes', 'attachment', 'verify_note',
+)
+
+
+def _tracking(category):
+    return category.tracking if category else 'UNIT'
+
+
 def update_asset(actor, asset, **changes):
+    """Edit descriptive fields only. Location, holder, quantity, status and company
+    changes must go through move/adjust/handover services."""
+    for field in changes:
+        if field not in EDITABLE_FIELDS:
+            raise AssetError(f'Field "{field}" cannot be edited here.', 400)
     with transaction.atomic():
-        locked = Asset.objects.select_for_update().get(pk=asset.pk)
+        locked = Asset.objects.select_for_update(of=('self',)).select_related('category').filter(pk=asset.pk).first()
+        if locked is None:
+            raise AssetError('Asset not found.', 404)
+        if 'category' in changes and changes['category'] != locked.category:
+            new_cat = changes['category']
+            if _tracking(new_cat) != _tracking(locked.category):
+                raise AssetError('Category change would switch UNIT/BULK tracking.', 400)
+            if _tracking(new_cat) == 'UNIT' and locked.quantity != 1:
+                raise AssetError('A unit-tracked asset must have quantity 1.', 400)
         changed = []
         for field, value in changes.items():
             if getattr(locked, field) != value:
@@ -126,23 +148,37 @@ def adjust_quantity(actor, asset, new_quantity, reason):
 
 
 def move_asset(actor, asset, to_location, quantity=None, reason=''):
+    """Move an asset (or part of a BULK line) into a room.
+
+    BULK lines merge into an existing line with the same name, category, company and
+    target room, but only if that line is IN_USE and not held by a person; a
+    NEEDS_VERIFICATION source never merges (merging would silently clear its
+    verification flag or a holder). Otherwise it splits or relocates the line.
+    """
     if quantity is not None and (isinstance(quantity, bool) or not isinstance(quantity, int)):
         raise AssetError('Quantity must be a whole number.', 400)
 
     with transaction.atomic():
-        probe = Asset.objects.get(pk=asset.pk)
-        merge_q = Q(
-            name=probe.name, category_id=probe.category_id, company=probe.company,
-            assigned_location=to_location, assigned_to__isnull=True, status='IN_USE',
+        # Serialize moves into a room, then lock source, then the merge target.
+        to_location = Location.objects.select_for_update().get(pk=to_location.pk)
+        src = (
+            Asset.objects.select_for_update(of=('self',)).select_related('category')
+            .filter(pk=asset.pk).first()
         )
-        # Lock the source and any merge-target line together, in pk order.
-        rows = list(
-            Asset.objects.select_for_update()
-            .filter(Q(pk=probe.pk) | (merge_q if _is_bulk(probe) else Q(pk__in=[])))
-            .order_by('pk')
-        )
-        src = next(r for r in rows if r.pk == probe.pk)
-        target = next((r for r in rows if r.pk != src.pk), None)
+        if src is None:
+            raise AssetError('Asset not found.', 404)
+        target = None
+        if _is_bulk(src):
+            target = (
+                Asset.objects.select_for_update()
+                .filter(
+                    name=src.name, category_id=src.category_id, company=src.company,
+                    assigned_location=to_location, assigned_to__isnull=True, status='IN_USE',
+                )
+                .exclude(pk=src.pk)
+                .order_by('pk')
+                .first()
+            )
 
         if src.status == 'RETIRED':
             raise AssetError('Retired assets cannot be moved.', 400)
