@@ -3,10 +3,11 @@
 Locking convention (same as asset_services): Location rows first (pk order), then the
 asset. Every public function is atomic and writes one AssetLog row per asset change.
 """
+import logging
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 
 from accounts.permissions import has_dynamic_permission
@@ -14,6 +15,7 @@ from hr.asset_services import AssetError, _is_bulk, _log, move_asset
 from hr.models import Asset, AssetHandover, Location
 
 HANDOVER_PERMISSION = 'assets:handover'
+logger = logging.getLogger(__name__)
 _REASON_CODES = {code for code, _ in AssetHandover.REASON_CHOICES}
 
 
@@ -27,14 +29,43 @@ def _lock_asset(asset):
     return locked
 
 
-def _lock_room_and_asset(asset):
-    """Lock the asset's current room (if any) then the asset. Returns (room, asset)."""
+def _lock_rooms_and_asset(asset, extra_room_ids=()):
+    """Global lock order: Location rows (ascending pk) -> Asset. (Handover rows come last.)
+
+    The unlocked read only tells us which room rows to lock. Returns (rooms_by_pk, asset).
+    """
     seen = Asset.objects.filter(pk=asset.pk).values_list('assigned_location_id', flat=True).first()
-    room = Location.objects.select_for_update().filter(pk=seen).first() if seen else None
+    ids = {i for i in (seen, *extra_room_ids) if i}
+    rooms = {r.pk: r for r in list(
+        Location.objects.select_for_update().filter(pk__in=ids).order_by('pk'))}
     locked = _lock_asset(asset)
     if locked.assigned_location_id != seen:
         raise AssetError('Asset was moved by someone else; reload and retry.', 409)
-    return room, locked
+    return rooms, locked
+
+
+def _lock_room_and_asset(asset):
+    rooms, locked = _lock_rooms_and_asset(asset)
+    return rooms.get(locked.assigned_location_id), locked
+
+
+def _lock_handover_chain(handover):
+    """Room -> Asset -> Handover. Returns (asset, handover); handover must still be PENDING."""
+    asset_id = AssetHandover.objects.filter(pk=handover.pk).values_list('asset_id', flat=True).first()
+    if asset_id is None:
+        raise AssetError('Handover not found.', 404)
+    _room, asset = _lock_room_and_asset(Asset(pk=asset_id))
+    locked = AssetHandover.objects.select_for_update().filter(pk=handover.pk).first()
+    if locked is None:
+        raise AssetError('Handover not found.', 404)
+    if locked.status != 'PENDING':
+        raise AssetError('Handover is no longer pending.', 409)
+    return asset, locked
+
+
+def _is_stale(asset, ho):
+    return (asset.assigned_to_id != ho.from_holder_id
+            or asset.assigned_location_id != ho.from_location_id)
 
 
 def _check_recipient(user, asset):
@@ -44,7 +75,7 @@ def _check_recipient(user, asset):
         raise AssetError('Recipient belongs to a different company.', 400)
 
 
-def assign_to_holder(actor, asset, holder, reason='', case=None, handover=None):
+def assign_to_holder(actor, asset, holder, reason='', case=None, handover=None, note=''):
     """Hand a UNIT asset to a person. BULK lines can never be held by a person."""
     with transaction.atomic():
         locked = _lock_asset(asset)
@@ -58,11 +89,12 @@ def assign_to_holder(actor, asset, holder, reason='', case=None, handover=None):
         locked.status = 'IN_USE'
         locked.save()
         _log(actor, locked, 'ASSIGNED', from_holder=previous, to_holder=holder,
-             from_location=locked.assigned_location, reason=reason, case=case, handover=handover)
+             from_location=locked.assigned_location, reason=reason, case=case,
+             handover=handover, note=note)
     return locked
 
 
-def return_to_pool(actor, asset, reason, case=None, handover=None):
+def return_to_pool(actor, asset, reason, case=None, handover=None, note=''):
     """Clear holder and room; the asset becomes IN_POOL (branch is kept)."""
     with transaction.atomic():
         _room, locked = _lock_room_and_asset(asset)
@@ -75,24 +107,27 @@ def return_to_pool(actor, asset, reason, case=None, handover=None):
         locked.status = 'IN_POOL'
         locked.save()
         _log(actor, locked, 'POOLED', from_holder=previous_holder, from_location=previous_room,
-             reason=reason, case=case, handover=handover)
+             reason=reason, case=case, handover=handover, note=note)
     return locked
 
 
-def resolve_fallback(actor, asset, reason, case=None, handover=None):
+def resolve_fallback(actor, asset, reason, case=None, handover=None, note=''):
     """Named person is handled by callers; here: room's Space Manager, else pool."""
     with transaction.atomic():
         room, locked = _lock_room_and_asset(asset)
         manager = room.assigned_to if room is not None else None
         if manager is not None and manager.is_active and manager.company == locked.company:
             if _is_bulk(locked):
-                _log(actor, locked, 'ASSIGNED', to_holder=manager, from_location=room,
-                     reason=reason, case=case, handover=handover,
-                     note=f'Left in {room.name} under Space Manager {manager}')
+                if locked.status == 'RETIRED':
+                    raise AssetError('Retired assets cannot be reassigned.', 400)
+                _log(actor, locked, 'ASSIGNED', from_location=room, reason=reason, case=case,
+                     handover=handover,
+                     note=note or f'Stays in {room.name} under Space Manager {manager}')
                 return locked, 'SPACE_MANAGER'
             return assign_to_holder(actor, locked, manager, reason=reason, case=case,
-                                    handover=handover), 'SPACE_MANAGER'
-        return return_to_pool(actor, locked, reason, case=case, handover=handover), 'POOL'
+                                    handover=handover, note=note), 'SPACE_MANAGER'
+        return return_to_pool(actor, locked, reason, case=case, handover=handover,
+                              note=note), 'POOL'
 
 
 def _can_act_on(actor, handover):
@@ -105,14 +140,21 @@ def start_handover(actor, asset, quantity, to_holder=None, to_location=None, rea
                    no_recipient_reason='', case=None):
     if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
         raise AssetError('Quantity must be a whole number, 1 or more.', 400)
+    if to_holder is not None and to_location is not None:
+        raise AssetError('Give either a recipient or a room, not both.', 400)
     if to_holder is None and to_location is None:
         if no_recipient_reason not in _REASON_CODES:
             raise AssetError('A reason is required when there is no recipient.', 400)
     with transaction.atomic():
-        room, locked = _lock_room_and_asset(asset)
+        extra = (to_location.pk,) if to_location is not None else ()
+        rooms, locked = _lock_rooms_and_asset(asset, extra)
         bulk = _is_bulk(locked)
         if quantity > locked.quantity or (not bulk and quantity != 1):
             raise AssetError(f'Quantity must be between 1 and {locked.quantity}.', 400)
+        if to_holder is None and to_location is None and bulk and quantity != locked.quantity:
+            raise AssetError(
+                'Bulk items go to the pool or Space Manager as a whole line; '
+                'use a room move for part of a line.', 400)
         if AssetHandover.objects.select_for_update().filter(asset=locked, status='PENDING').exists():
             raise AssetError('This asset already has a pending handover.', 409)
         common = dict(
@@ -128,7 +170,7 @@ def start_handover(actor, asset, quantity, to_holder=None, to_location=None, rea
                 raise AssetError('Recipient already holds this asset.', 400)
             days = getattr(settings, 'ASSET_HANDOVER_EXPIRY_DAYS', 3)
             return AssetHandover.objects.create(
-                to_holder=to_holder, to_location=to_location, status='PENDING',
+                to_holder=to_holder, status='PENDING',
                 expires_at=timezone.now() + timedelta(days=days),
                 no_recipient_note=reason or '', **common,
             )
@@ -152,22 +194,13 @@ def start_handover(actor, asset, quantity, to_holder=None, to_location=None, rea
         return handover
 
 
-def _lock_handover(handover):
-    locked = AssetHandover.objects.select_for_update().filter(pk=handover.pk).first()
-    if locked is None:
-        raise AssetError('Handover not found.', 404)
-    if locked.status != 'PENDING':
-        raise AssetError('Handover is no longer pending.', 409)
-    return locked
-
-
 def accept_handover(actor, handover):
+    """Do not wrap in an outer atomic: a stale accept commits CANCELLED, then raises 409."""
     stale = False
     with transaction.atomic():
-        locked = _lock_handover(handover)
+        asset, locked = _lock_handover_chain(handover)
         if not _can_act_on(actor, locked):
             raise AssetError('Only the recipient can accept this handover.', 403)
-        asset = _lock_asset(locked.asset)
         if asset.assigned_to_id != locked.from_holder_id:
             locked.status = 'CANCELLED'
             locked.save()
@@ -184,24 +217,35 @@ def accept_handover(actor, handover):
 
 
 def reject_handover(actor, handover, note=''):
+    """Do not wrap in an outer atomic: a stale reject commits CANCELLED, then raises 409.
+
+    The rejection note goes only to the AssetLog row; the initiator's text is kept.
+    """
+    stale = False
     with transaction.atomic():
-        locked = _lock_handover(handover)
+        asset, locked = _lock_handover_chain(handover)
         if not _can_act_on(actor, locked):
             raise AssetError('Only the recipient can reject this handover.', 403)
-        locked.status = 'REJECTED'
-        if note:
-            locked.no_recipient_note = note
-        _asset, outcome = resolve_fallback(
-            actor, locked.asset, 'Handover rejected', case=locked.case, handover=locked,
-        )
-        locked.fallback = outcome
-        locked.save()
+        if _is_stale(asset, locked):
+            locked.status = 'CANCELLED'
+            locked.save()
+            stale = True
+        else:
+            locked.status = 'REJECTED'
+            _asset, outcome = resolve_fallback(
+                actor, asset, 'Handover rejected', case=locked.case, handover=locked,
+                note=(f'Rejected: {note}' if note else ''),
+            )
+            locked.fallback = outcome
+            locked.save()
+    if stale:
+        raise AssetError('Asset has changed since the handover started; handover cancelled.', 409)
     return locked
 
 
 def cancel_handover(actor, handover):
     with transaction.atomic():
-        locked = _lock_handover(handover)
+        asset, locked = _lock_handover_chain(handover)
         if actor is None or not (
             actor.pk == locked.initiated_by_id or has_dynamic_permission(actor, HANDOVER_PERMISSION)
         ):
@@ -211,26 +255,59 @@ def cancel_handover(actor, handover):
     return locked
 
 
+def _cancel_with_note(pk, why):
+    with transaction.atomic():
+        ho = AssetHandover.objects.select_for_update().filter(pk=pk, status='PENDING').first()
+        if ho is not None:
+            ho.status = 'CANCELLED'
+            ho.no_recipient_note = f'{ho.no_recipient_note} [cancelled: {why}]'.strip()
+            ho.save()
+
+
 def expire_pending(now=None):
+    """Expire overdue handovers; one bad item never blocks the rest. Returns EXPIRED count."""
     now = now or timezone.now()
     ids = list(
         AssetHandover.objects.filter(status='PENDING', expires_at__lte=now).values_list('pk', flat=True)
     )
     expired = 0
     for pk in ids:
-        with transaction.atomic():
-            ho = AssetHandover.objects.select_for_update().filter(pk=pk, status='PENDING').first()
-            if ho is None:
-                continue
-            asset = _lock_asset(ho.asset)
-            if (asset.assigned_to_id != ho.from_holder_id
-                    or asset.assigned_location_id != ho.from_location_id):
-                ho.status = 'CANCELLED'
-                ho.save()
-                continue
-            ho.status = 'EXPIRED'
-            _asset, outcome = resolve_fallback(None, asset, 'Handover expired', case=ho.case, handover=ho)
-            ho.fallback = outcome
-            ho.save()
-            expired += 1
+        try:
+            with transaction.atomic():
+                if _expire_one(pk):
+                    expired += 1
+        except AssetError as exc:
+            logger.warning('Handover %s not expired: %s', pk, exc.message)
+            if exc.status_code == 400:
+                _safe_cancel(pk, exc.message)
+        except DatabaseError:
+            logger.warning('Handover %s not expired: database error', pk, exc_info=True)
     return expired
+
+
+def _safe_cancel(pk, why):
+    try:
+        _cancel_with_note(pk, why)
+    except DatabaseError:
+        logger.warning('Handover %s could not be cancelled', pk, exc_info=True)
+
+
+def _expire_one(pk):
+    ho0 = AssetHandover.objects.filter(pk=pk, status='PENDING').first()
+    if ho0 is None:
+        return False
+    asset, ho = _lock_handover_chain(ho0)
+    if asset.status == 'RETIRED':
+        ho.status = 'CANCELLED'
+        ho.no_recipient_note = f'{ho.no_recipient_note} [cancelled: asset retired]'.strip()
+        ho.save()
+        return False
+    if _is_stale(asset, ho):
+        ho.status = 'CANCELLED'
+        ho.save()
+        return False
+    ho.status = 'EXPIRED'
+    _asset, outcome = resolve_fallback(None, asset, 'Handover expired', case=ho.case, handover=ho)
+    ho.fallback = outcome
+    ho.save()
+    return True

@@ -1,5 +1,6 @@
 from datetime import timedelta
 from io import StringIO
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
@@ -186,3 +187,132 @@ class AssetHandoverTests(TestCase):
         out = StringIO()
         call_command('expire_asset_handovers', stdout=out)
         self.assertEqual(out.getvalue().strip(), '0')
+
+    # ---- fix round 1 ----
+    def pending(self, a=None):
+        a = a or self.unit()
+        return a, hs.start_handover(self.actor, a, 1, to_holder=self.recipient)
+
+    def test_reject_non_pending_is_409(self):
+        _a, h = self.pending()
+        hs.cancel_handover(self.actor, h)
+        with self.assertRaises(AssetError) as ctx:
+            hs.reject_handover(self.recipient, h)
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_reject_by_stranger_is_403(self):
+        _a, h = self.pending()
+        with self.assertRaises(AssetError) as ctx:
+            hs.reject_handover(self.actor, h)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_reject_stale_cancels_and_409(self):
+        a, h = self.pending()
+        Asset.objects.filter(pk=a.pk).update(assigned_to=self.manager)
+        logs = AssetLog.objects.count()
+        with self.assertRaises(AssetError) as ctx:
+            hs.reject_handover(self.recipient, h)
+        self.assertEqual(ctx.exception.status_code, 409)
+        h.refresh_from_db()
+        self.assertEqual(h.status, 'CANCELLED')
+        self.assertEqual(AssetLog.objects.count(), logs)
+
+    def test_reject_keeps_initiator_reason(self):
+        a = self.unit()
+        h = hs.start_handover(self.actor, a, 1, to_holder=self.recipient, reason='original')
+        h = hs.reject_handover(self.recipient, h, note='nope')
+        self.assertEqual(h.no_recipient_note, 'original')
+        self.assertIn('nope', AssetLog.objects.filter(handover=h).get().note)
+
+    def test_recipient_equal_to_holder_is_400(self):
+        a = self.unit()
+        with self.assertRaises(AssetError) as ctx:
+            hs.start_handover(self.actor, a, 1, to_holder=self.holder)
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_holder_and_location_together_is_400(self):
+        a = self.unit()
+        with self.assertRaises(AssetError) as ctx:
+            hs.start_handover(self.actor, a, 1, to_holder=self.recipient, to_location=self.room2)
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_other_company_space_manager_goes_to_pool(self):
+        self.manager.company = 'FLAG'
+        self.manager.save()
+        a = self.unit()
+        h = hs.start_handover(self.actor, a, 1, no_recipient_reason='SPARE')
+        self.assertEqual(h.fallback, 'POOL')
+
+    def test_bulk_fallback_partial_quantity_is_400(self):
+        a = self.bulk(qty=5)
+        with self.assertRaises(AssetError) as ctx:
+            hs.start_handover(self.actor, a, 2, no_recipient_reason='SPARE')
+        self.assertEqual(ctx.exception.status_code, 400)
+        h = hs.start_handover(self.actor, a, 5, no_recipient_reason='SPARE')
+        self.assertEqual(h.fallback, 'SPACE_MANAGER')
+
+    def test_bulk_space_manager_log_has_no_holder(self):
+        a = self.bulk()
+        hs.start_handover(self.actor, a, 5, no_recipient_reason='SPARE')
+        log = AssetLog.objects.filter(action='ASSIGNED').get()
+        self.assertIsNone(log.to_holder_id)
+        self.assertIn('Stays in', log.note)
+
+    def test_expire_cancels_when_location_changed(self):
+        a, h = self.pending()
+        Asset.objects.filter(pk=a.pk).update(assigned_location=self.room2)
+        logs = AssetLog.objects.count()
+        n = hs.expire_pending(now=timezone.now() + timedelta(days=4))
+        h.refresh_from_db()
+        self.assertEqual((n, h.status), (0, 'CANCELLED'))
+        self.assertEqual(AssetLog.objects.count(), logs)
+
+    def test_expire_retired_asset_cancelled_and_others_continue(self):
+        a1, h1 = self.pending()
+        a2, h2 = self.pending(self.unit())
+        a3, h3 = self.pending(self.unit())
+        Asset.objects.filter(pk=a1.pk).update(status='RETIRED')
+        real = hs.resolve_fallback
+
+        def flaky(actor, asset, *a, **kw):
+            if asset.pk == a2.pk:
+                raise AssetError('boom', 400)
+            return real(actor, asset, *a, **kw)
+
+        with mock.patch.object(hs, 'resolve_fallback', flaky):
+            with self.assertLogs('hr.asset_handover_services', 'WARNING'):
+                n = hs.expire_pending(now=timezone.now() + timedelta(days=4))
+        for h in (h1, h2, h3):
+            h.refresh_from_db()
+        self.assertEqual(n, 1)
+        self.assertEqual((h1.status, h2.status, h3.status), ('CANCELLED', 'CANCELLED', 'EXPIRED'))
+        self.assertIn('retired', h1.no_recipient_note)
+
+    def test_expire_database_error_on_one_item_does_not_block_others(self):
+        from django.db import DatabaseError
+        a1, h1 = self.pending()
+        a2, h2 = self.pending(self.unit())
+        real = hs.resolve_fallback
+
+        def flaky(actor, asset, *a, **kw):
+            if asset.pk == a1.pk:
+                raise DatabaseError('lock timeout')
+            return real(actor, asset, *a, **kw)
+
+        with mock.patch.object(hs, 'resolve_fallback', flaky):
+            with self.assertLogs('hr.asset_handover_services', 'WARNING'):
+                n = hs.expire_pending(now=timezone.now() + timedelta(days=4))
+        h1.refresh_from_db()
+        h2.refresh_from_db()
+        self.assertEqual((n, h1.status, h2.status), (1, 'PENDING', 'EXPIRED'))
+
+    def test_exactly_one_log_row_per_fallback_action(self):
+        for outcome_room in (self.room, self.bare_room):
+            a = self.unit(room=outcome_room)
+            before = AssetLog.objects.count()
+            hs.resolve_fallback(self.actor, a, 'x')
+            self.assertEqual(AssetLog.objects.count(), before + 1)
+        b = self.bulk()
+        before = AssetLog.objects.count()
+        hs.resolve_fallback(self.actor, b, 'x')
+        self.assertEqual(AssetLog.objects.count(), before + 1)
