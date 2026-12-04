@@ -257,7 +257,8 @@ class AssetCategorySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = AssetCategory
-        fields = ['id', 'name', 'classification', 'created_at']
+        fields = ['id', 'name', 'classification', 'tracking', 'created_at']
+        read_only_fields = ['tracking']
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

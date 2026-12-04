@@ -309,3 +309,13 @@ class AssetApiTests(APITestCase):
         self.client.force_authenticate(nobody)
         for url in ('/api/assets/', '/api/floors/', '/api/asset-log/'):
             self.assertEqual(self.client.get(url).status_code, 403, url)
+
+    # ---- fix wave
+    def test_asset_api_exposes_category_tracking(self):
+        a = self.bulk()
+        r = self.client.get(f'/api/assets/{a.pk}/')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data['category_details']['tracking'], 'BULK')
+        u = self.unit()
+        r = self.client.get(f'/api/assets/{u.pk}/')
+        self.assertEqual(r.data['category_details']['tracking'], 'UNIT')
