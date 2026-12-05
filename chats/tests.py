@@ -350,3 +350,39 @@ class ChatMentionTests(APITestCase):
         conv_after = res_after.json()[0]
         self.assertEqual(conv_after["unread_count"], 0)
         self.assertEqual(conv_after["unread_mention_count"], 0)
+
+
+class ConversationUnreadCountTests(APITestCase):
+    """Regression: a message read by me must stay read when other members read it too."""
+
+    def setUp(self):
+        self.alice = User.objects.create_user(username="alice_u", password="Password123!")
+        self.bob = User.objects.create_user(username="bob_u", password="Password123!")
+        self.charlie = User.objects.create_user(username="charlie_u", password="Password123!")
+        self.conv = Conversation.objects.create(type="GROUP", name="Media", created_by=self.alice)
+        self.conv.participants.add(self.alice, self.bob, self.charlie)
+        self.msg = Message.objects.create(conversation=self.conv, sender=self.alice, text="Good")
+
+    def _unread(self, user):
+        self.client.force_authenticate(user=user)
+        res = self.client.get(reverse("conversation-list"))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        row = next(c for c in res.json() if c["id"] == self.conv.id)
+        return row["unread_count"], row["unread_mention_count"]
+
+    def test_unread_until_read(self):
+        self.assertEqual(self._unread(self.bob)[0], 1)
+        self.assertEqual(self._unread(self.charlie)[0], 1)
+
+    def test_read_stays_read_when_other_member_also_reads(self):
+        self.msg.read_by.add(self.bob)
+        self.msg.read_by.add(self.charlie)
+        self.assertEqual(self._unread(self.bob), (0, 0))
+        self.assertEqual(self._unread(self.charlie), (0, 0))
+
+    def test_only_reader_cleared_others_still_unread(self):
+        self.msg.read_by.add(self.bob)
+        self.msg.mentions.add(self.charlie)
+        self.msg.read_by.add(self.alice)  # a third reader row
+        self.assertEqual(self._unread(self.bob)[0], 0)
+        self.assertEqual(self._unread(self.charlie), (1, 1))
