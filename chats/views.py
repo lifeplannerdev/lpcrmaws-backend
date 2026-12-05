@@ -8,7 +8,7 @@ from rest_framework import status
 
 from django.shortcuts import get_object_or_404
 from django.contrib.auth import get_user_model
-from django.db.models import Prefetch, Count, Q, Max
+from django.db.models import Prefetch, Count, Q, Max, OuterRef, Subquery, IntegerField
 from django.db.models.functions import Coalesce
 
 from .models import Conversation, Message
@@ -66,23 +66,32 @@ class ConversationListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        # Unread counts use per-conversation subqueries. Negating a multi-valued
+        # relation (~Q(messages__read_by=user)) inside Count() matches rows of OTHER
+        # readers, so a message read by me reappeared as unread once anyone else read it.
+        unread_msgs = (
+            Message.objects.filter(conversation=OuterRef("pk"))
+            .exclude(sender=request.user)
+            .exclude(read_by=request.user)
+            .order_by()
+        )
+
+        def _count_subquery(queryset):
+            return Coalesce(
+                Subquery(
+                    queryset.values("conversation")
+                    .annotate(c=Count("id"))
+                    .values("c")[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            )
+
         qs = (
             Conversation.objects.filter(participants=request.user)
             .annotate(
-                unread_count=Count(
-                    "messages",
-                    filter=Q(messages__isnull=False)
-                    & ~Q(messages__sender=request.user)
-                    & ~Q(messages__read_by=request.user),
-                    distinct=True,
-                ),
-                unread_mention_count=Count(
-                    "messages",
-                    filter=Q(messages__mentions=request.user)
-                    & ~Q(messages__sender=request.user)
-                    & ~Q(messages__read_by=request.user),
-                    distinct=True,
-                ),
+                unread_count=_count_subquery(unread_msgs),
+                unread_mention_count=_count_subquery(unread_msgs.filter(mentions=request.user)),
                 last_activity=Coalesce(Max("messages__created_at"), "created_at"),
             )
             .prefetch_related(
