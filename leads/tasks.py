@@ -4,8 +4,8 @@ from django.utils import timezone
 from datetime import timedelta
 import requests
 
-@shared_task
-def process_meta_webhook(webhook_log_id, payload):
+@shared_task(bind=True, max_retries=5)
+def process_meta_webhook(self, webhook_log_id, payload):
     from .models import WebhookLog, Lead, FollowUp
     from django.contrib.auth import get_user_model
     User = get_user_model()
@@ -14,6 +14,8 @@ def process_meta_webhook(webhook_log_id, payload):
     if webhook_log_id:
         log = WebhookLog.objects.filter(id=webhook_log_id).first()
         
+    unreached = []  # leads Meta did not hand over; only these are tried again
+
     try:
         # Meta sends changes in entry -> changes -> value
         if 'entry' in payload:
@@ -30,7 +32,14 @@ def process_meta_webhook(webhook_log_id, payload):
                                 continue
                             
                             graph_url = f"https://graph.facebook.com/v19.0/{leadgen_id}?access_token={meta_token}"
-                            response = requests.get(graph_url, timeout=10)
+                            try:
+                                response = requests.get(graph_url, timeout=10)
+                            except requests.RequestException:
+                                unreached.append(change)
+                                continue
+                            if response.status_code == 429 or response.status_code >= 500:
+                                unreached.append(change)
+                                continue
                             if response.status_code == 200:
                                 lead_data = response.json()
                                 field_data = lead_data.get('field_data', [])
@@ -91,14 +100,26 @@ def process_meta_webhook(webhook_log_id, payload):
                                     
                                     # Leave new Meta leads unassigned rather than assigning to superuser/admin
 
-        if log:
+        if log and not unreached:
             log.processed = True
+            log.error_message = None
             log.save()
     except Exception as e:
         if log:
             log.error_message = str(e)
             log.save()
         raise e
+
+    if unreached:
+        if log:
+            # Ids only: the request address carries the access token.
+            ids = ', '.join(str(c.get('value', {}).get('leadgen_id')) for c in unreached)
+            log.error_message = f'Meta did not return lead(s): {ids}'
+            log.save()
+        if self.request.retries < self.max_retries:
+            # After 1, 2, 4, 8 and 16 minutes.
+            raise self.retry(args=[webhook_log_id, {'entry': [{'changes': unreached}]}],
+                             countdown=60 * 2 ** self.request.retries)
 
 
 @shared_task

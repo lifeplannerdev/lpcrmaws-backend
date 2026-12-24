@@ -2,8 +2,10 @@
 import gzip
 import json
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import requests
+from celery.exceptions import Retry
 from django.contrib.auth import get_user_model
 from django.db import connection
 from django.test import override_settings
@@ -14,7 +16,8 @@ from rest_framework.test import APITestCase
 from accounts.models import Role
 from chats.models import Conversation, Message
 from hr.models import Penalty
-from leads.models import FollowUp, Lead
+from leads.models import FollowUp, Lead, WebhookLog
+from leads.tasks import process_meta_webhook
 from tasks.models import Task
 
 User = get_user_model()
@@ -151,6 +154,69 @@ class Transport(Data):
         from leads.tasks import process_meta_webhook
         payload = {'entry': [{'changes': [{'field': 'leadgen', 'value': {'leadgen_id': '1'}}]}]}
         with patch('leads.tasks.requests.get') as get:
-            get.return_value.status_code = 500
+            get.return_value.status_code = 404
             process_meta_webhook(None, payload)
         self.assertEqual(get.call_args.kwargs.get('timeout'), 10)
+
+
+def leadgen(*ids):
+    return {'entry': [{'changes': [{'field': 'leadgen', 'value': {'leadgen_id': i}} for i in ids]}]}
+
+
+def answer(leadgen_id, status=200):
+    reply = MagicMock(status_code=status)
+    reply.json.return_value = {'field_data': [
+        {'name': 'full_name', 'values': [f'Lead {leadgen_id}']},
+        {'name': 'phone_number', 'values': [f'98{leadgen_id:>08}']},
+    ]}
+    return reply
+
+
+@override_settings(META_ACCESS_TOKEN='secret-token')
+class MetaRetry(APITestCase):
+    def setUp(self):
+        quiet = patch('utils.pusher.pusher_client', None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.log = WebhookLog.objects.create(source='META', payload=leadgen('1', '2'))
+
+    def run_task(self, side_effect, retries=0):
+        with patch('leads.tasks.requests.get', side_effect=side_effect), \
+                patch.object(process_meta_webhook, 'retry', side_effect=Retry()) as retry:
+            process_meta_webhook.push_request(retries=retries)
+            try:
+                process_meta_webhook.run(self.log.id, leadgen('1', '2'))
+            except Retry:
+                pass
+            finally:
+                process_meta_webhook.pop_request()
+        self.log.refresh_from_db()
+        return retry
+
+    def test_only_the_lead_that_timed_out_is_tried_again(self):
+        timeout = requests.ConnectTimeout('https://graph.facebook.com/v19.0/1?access_token=secret-token')
+        retry = self.run_task([timeout, answer('2')])
+        self.assertEqual(list(Lead.objects.values_list('name', flat=True)), ['Lead 2'])
+        self.assertEqual(retry.call_args.kwargs['args'], [self.log.id, leadgen('1')])
+        self.assertEqual(retry.call_args.kwargs['countdown'], 60)
+        self.assertFalse(self.log.processed)
+        self.assertNotIn('secret-token', self.log.error_message)
+
+    def test_a_busy_or_broken_meta_is_tried_again_later_each_time(self):
+        retry = self.run_task([answer('1', 503), answer('2', 429)], retries=2)
+        self.assertEqual(retry.call_args.kwargs['args'], [self.log.id, leadgen('1', '2')])
+        self.assertEqual(retry.call_args.kwargs['countdown'], 240)
+
+    def test_after_the_last_try_the_log_keeps_the_missing_lead(self):
+        retry = self.run_task([requests.ReadTimeout(), answer('2')], retries=5)
+        retry.assert_not_called()
+        self.assertFalse(self.log.processed)
+        self.assertIn('1', self.log.error_message)
+
+    def test_success_clears_an_earlier_error(self):
+        self.log.error_message = 'earlier'
+        self.log.save()
+        retry = self.run_task([answer('1'), answer('2')], retries=1)
+        retry.assert_not_called()
+        self.assertTrue(self.log.processed)
+        self.assertIsNone(self.log.error_message)
