@@ -30,7 +30,7 @@ def process_meta_webhook(webhook_log_id, payload):
                                 continue
                             
                             graph_url = f"https://graph.facebook.com/v19.0/{leadgen_id}?access_token={meta_token}"
-                            response = requests.get(graph_url)
+                            response = requests.get(graph_url, timeout=10)
                             if response.status_code == 200:
                                 lead_data = response.json()
                                 field_data = lead_data.get('field_data', [])

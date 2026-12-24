@@ -18,7 +18,8 @@ class UserSerializer(serializers.ModelSerializer):
         return full or obj.username
 
     def get_role(self, obj):
-        first_role = obj.db_roles.first()
+        # .all() so a prefetch is used; the lowest id is what .first() picked.
+        first_role = min(obj.db_roles.all(), key=lambda r: r.pk, default=None)
         return first_role.name if first_role else (obj.team or "")
 
 

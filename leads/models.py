@@ -153,6 +153,7 @@ class Lead(models.Model):
             models.Index(fields=['assigned_to']),
             models.Index(fields=['sub_assigned_to']),
             models.Index(fields=['assigned_to', 'status']),
+            models.Index(fields=['company', '-created_at'], name='lead_company_time_idx'),
         ]
 
     def __str__(self):

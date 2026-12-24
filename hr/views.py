@@ -55,7 +55,7 @@ class PenaltyListCreateAPI(APIView):
     permission_classes = [HasPenaltyPermission]
     
     def get(self, request):
-        penalties = Penalty.objects.all()
+        penalties = Penalty.objects.select_related('user')
         
         my_only = request.GET.get('my_only', '').lower() in ['true', '1']
         
