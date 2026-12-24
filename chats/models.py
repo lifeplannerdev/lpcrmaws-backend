@@ -45,5 +45,8 @@ class Message(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        indexes = [models.Index(fields=['conversation', '-created_at'], name='chat_msg_conv_time_idx')]
+
     def __str__(self):
         return f"Message {self.id} by {self.sender}"

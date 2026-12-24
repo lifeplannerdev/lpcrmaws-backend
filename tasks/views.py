@@ -207,7 +207,7 @@ class EmployeeListAPIView(generics.ListAPIView):
                 scoped_q |= Q(db_roles__name='DOCUMENTATION')
             qs = qs.filter(scoped_q).distinct()
             
-        return qs.order_by('first_name', 'last_name', 'username')
+        return qs.prefetch_related('db_roles').order_by('first_name', 'last_name', 'username')
 
 
 # ── Task List / Create ────────────────────────────────────────────────────────
@@ -261,7 +261,7 @@ class TaskListCreateAPIView(generics.ListCreateAPIView):
         if user_filter:
             qs = qs.filter(assigned_to_id=user_filter)
 
-        return qs
+        return qs.select_related('requires_attention_from').prefetch_related('assigned_to__db_roles')
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -743,6 +743,7 @@ class PendingTasksAPIView(APIView):
         qs = _task_queryset_for_user(user, base_qs=base_qs)
         qs = CompanyFilterBackend().filter_queryset(request, qs, self)
         qs = _apply_priority_ordering(qs).order_by('priority_order', 'deadline')
+        qs = qs.select_related('requires_attention_from').prefetch_related('assigned_to__db_roles')
         return Response(TaskSerializer(qs, many=True).data)
 
 

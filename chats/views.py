@@ -87,6 +87,10 @@ class ConversationListView(APIView):
                 0,
             )
 
+        # Only the newest message of each conversation is shown, so only that one is read.
+        newest = Message.objects.filter(conversation=OuterRef("pk")).order_by("-created_at", "-id").values("id")[:1]
+        newest_ids = Conversation.objects.filter(participants=request.user).values_list(Subquery(newest), flat=True)
+
         qs = (
             Conversation.objects.filter(participants=request.user)
             .annotate(
@@ -95,12 +99,14 @@ class ConversationListView(APIView):
                 last_activity=Coalesce(Max("messages__created_at"), "created_at"),
             )
             .prefetch_related(
-                "participants",
+                "participants__db_roles",
                 Prefetch(
                     "messages",
-                    queryset=Message.objects.select_related(
+                    queryset=Message.objects.filter(id__in=newest_ids).select_related(
                         "sender", "reply_to", "reply_to__sender"
-                    ).prefetch_related("mentions").order_by("-created_at"),
+                    ).prefetch_related(
+                        "sender__db_roles", "reply_to__sender__db_roles", "mentions__db_roles", "delivered_to", "read_by"
+                    ),
                 ),
             )
             .order_by("-last_activity")
@@ -127,7 +133,21 @@ class MessageListView(APIView):
             "sender", "reply_to", "reply_to__sender"
         ).prefetch_related(
             "sender__db_roles", "reply_to__sender__db_roles", "mentions", "mentions__db_roles", "delivered_to", "read_by"
-        ).order_by("created_at")
+        ).order_by("created_at", "id")
+
+        # Optional paging: the newest `limit` messages older than `before`. Without them, everything.
+        def number(name):
+            value = request.query_params.get(name, "")
+            return int(value) if value.isdecimal() and len(value) < 19 else 0
+
+        before, limit = number("before"), min(number("limit"), 100)
+        if before:
+            anchor = Message.objects.filter(conversation=conversation, id=before).first()
+            messages = messages.filter(
+                Q(created_at__lt=anchor.created_at) | Q(created_at=anchor.created_at, id__lt=anchor.id)
+            ) if anchor else messages.filter(id__lt=before)  # deleted meanwhile
+        if limit:
+            messages = list(messages.reverse()[:limit])[::-1]
 
         serializer = MessageSerializer(messages, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)

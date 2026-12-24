@@ -398,6 +398,7 @@ class TodayFollowUpsAPIView(APIView):
             )
 
         queryset = queryset.filter(status='pending').exclude(lead__status__in=['CLOSED', 'CONVERTED'])
+        queryset = queryset.select_related('lead', 'processing_student', 'assigned_to')
         serializer = FollowUpSerializer(queryset, many=True)
         return Response(serializer.data)
 

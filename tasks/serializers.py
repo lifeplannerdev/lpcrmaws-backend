@@ -16,10 +16,10 @@ class EmployeeSerializer(serializers.ModelSerializer):
         fields = ['id', 'username', 'first_name', 'last_name', 'is_active', 'role', 'role_names', 'team', 'location']
         
     def get_role(self, obj):
-        return ", ".join(obj.db_roles.values_list('name', flat=True))
+        return ", ".join(r.name for r in obj.db_roles.all())
 
     def get_role_names(self, obj):
-        return list(obj.db_roles.values_list('name', flat=True))
+        return [r.name for r in obj.db_roles.all()]
 
 
 #  Task Serializer 
@@ -47,7 +47,7 @@ class TaskSerializer(serializers.ModelSerializer):
 
     def get_assigned_to_roles(self, obj):
         if obj.assigned_to:
-            return list(obj.assigned_to.db_roles.values_list('name', flat=True))
+            return [r.name for r in obj.assigned_to.db_roles.all()]
         return []
 
     def get_assigned_to_full_name(self, obj):
