@@ -22,6 +22,10 @@ User = get_user_model()
 
 class Data(APITestCase):
     def setUp(self):
+        # Tests must never send live events: settings carry real Pusher keys as defaults.
+        quiet = patch('utils.pusher.pusher_client', None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
         self.me = User.objects.create_superuser(username='boss', password='x', email='b@x.test')
         self.role = Role.objects.create(name='CM')
         self.made = 0
@@ -121,7 +125,18 @@ class MessagePages(Data):
         self.assertEqual(self.ids_of('?limit=-4'), self.ids)
         other = Conversation.objects.create(type='DIRECT', created_by=self.me)
         secret = Message.objects.create(conversation=other, sender=self.me, text='s')
-        self.assertEqual(self.ids_of(f'?limit=3&before={secret.id}'), [])
+        self.assertNotIn(secret.id, self.ids_of(f'?limit=3&before={secret.id}'))
+
+    def test_a_deleted_anchor_still_reads_what_is_older(self):
+        Message.objects.filter(id=self.ids[3]).delete()
+        self.assertEqual(self.ids_of(f'?limit=2&before={self.ids[3]}'), self.ids[1:3])
+
+    def test_odd_numbers_do_not_break_it_and_a_page_has_a_maximum(self):
+        for query in ('?limit=%C2%B2', '?before=%C2%B2', '?limit=' + '9' * 30, '?before=' + '9' * 30):
+            self.assertEqual(self.ids_of(query), self.ids, query)
+        Message.objects.bulk_create(
+            [Message(conversation=self.chat, sender=self.me, text='x') for _ in range(120)])
+        self.assertEqual(len(self.ids_of('?limit=5000')), 100)
 
 
 class Transport(Data):

@@ -138,14 +138,14 @@ class MessageListView(APIView):
         # Optional paging: the newest `limit` messages older than `before`. Without them, everything.
         def number(name):
             value = request.query_params.get(name, "")
-            return int(value) if value.isdigit() else 0
+            return int(value) if value.isdecimal() and len(value) < 19 else 0
 
-        before, limit = number("before"), number("limit")
+        before, limit = number("before"), min(number("limit"), 100)
         if before:
             anchor = Message.objects.filter(conversation=conversation, id=before).first()
             messages = messages.filter(
                 Q(created_at__lt=anchor.created_at) | Q(created_at=anchor.created_at, id__lt=anchor.id)
-            ) if anchor else messages.none()
+            ) if anchor else messages.filter(id__lt=before)  # deleted meanwhile
         if limit:
             messages = list(messages.reverse()[:limit])[::-1]
 
