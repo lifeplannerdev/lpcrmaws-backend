@@ -167,3 +167,13 @@ class StudentBatchEndDateSerializerTests(APITestCase):
         )
         self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
         self.assertEqual(patch_res.data['phone'], '9999999999')
+
+
+class EmergencyEndpointsRemovedTests(APITestCase):
+    """The anonymous database reset/restore URLs must not exist (DEV-119)."""
+
+    def test_reset_and_restore_urls_are_gone(self):
+        for path in ('/api/students/emergency-reset-db/', '/api/students/emergency-restore-data/'):
+            with self.subTest(path=path):
+                # No token is sent, so the old code could only answer 401 here.
+                self.assertEqual(self.client.get(path, secure=True).status_code, status.HTTP_404_NOT_FOUND)
