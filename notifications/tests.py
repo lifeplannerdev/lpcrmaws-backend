@@ -136,3 +136,14 @@ class DueSummaryAndList(TestCase):
         data = client.get('/api/notifications/').data
         self.assertEqual(len(data), 100)
         self.assertEqual(set(data[0]), {'id', 'type', 'message', 'by', 'is_read', 'related_id', 'time'})
+
+
+class SenderTokens(TestCase):
+    def test_a_deactivated_person_gets_nothing(self):
+        from notifications.models import DevicePushToken
+        from utils.expo_push import _send_expo_push_sync
+        gone = person('gone', is_active=False)
+        DevicePushToken.objects.create(user=gone, token='ExponentPushToken[x]')
+        with mock.patch('utils.expo_push.requests.post') as post:
+            _send_expo_push_sync(gone.id, 't', 'b')
+        post.assert_not_called()
