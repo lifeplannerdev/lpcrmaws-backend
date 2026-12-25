@@ -57,6 +57,13 @@ class EveningRule(TestCase):
         self.assertFalse(is_lead_user(person('doc', 'DOCUMENTATION', ['leads:read_own'])))
         self.assertFalse(is_lead_user(person('ops', 'OPS', ['leads:read_own'])))
 
+    def test_a_closed_day_cannot_be_redone_with_a_new_report(self):
+        self.old()
+        again = self.create(self.seller, report_text=BLOCK + 'new', report_date=self.today - timedelta(days=1))
+        self.assertEqual(again.status_code, 400)
+        self.assertEqual(again.data['detail'], CLOSED)
+        self.assertEqual(self.create(self.seller, report_text=BLOCK + 'today').status_code, 201)
+
     def test_percentage_counts_lead_text_only(self):
         self.assertEqual(self.old(report_text=BLOCK).completion_percentage, 50)
         self.assertEqual(self.old(report_text=BLOCK + 'x').completion_percentage, 100)

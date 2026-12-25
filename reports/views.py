@@ -40,6 +40,10 @@ class DailyReportCreateView(generics.CreateAPIView):
         if is_lead_user(user) and not written:
             raise ValidationError({"detail": FILL_MESSAGE})
 
+        # A second report for a past day would get round its closing.
+        if report_date < localdate() and DailyReport.objects.filter(user=user, report_date=report_date).exists():
+            raise ValidationError({"detail": CLOSED_MESSAGE})
+
         # An agenda left out stays empty: yesterday's is read from yesterday's report.
         report = serializer.save(
             user=user,
