@@ -1,3 +1,6 @@
+from django.utils.timezone import localdate
+
+from .rules import editable_halves
 from rest_framework import serializers
 from .models import DailyReport, DailyReportAttachment, ReportTimingSettings
 
@@ -45,6 +48,8 @@ class DailyReportSerializer(serializers.ModelSerializer):
     view_url = serializers.SerializerMethodField()
 
     completion_percentage = serializers.ReadOnlyField()
+    can_edit_report = serializers.SerializerMethodField()
+    can_edit_agenda = serializers.SerializerMethodField()
     is_report_late = serializers.ReadOnlyField()
     is_agenda_late = serializers.ReadOnlyField()
     agenda_late_by = serializers.ReadOnlyField()
@@ -59,6 +64,7 @@ class DailyReportSerializer(serializers.ModelSerializer):
             "id", "user", "user_name", "user_email", "user_location", "user_roles", "name", 
             "report_heading", "report_text", "report_submitted_at",
             "agenda_heading", "next_day_agenda", "agenda_submitted_at",
+"can_edit_report", "can_edit_agenda",
             "completion_percentage", "is_report_late", "is_agenda_late",
             "agenda_late_by", "report_late_by",
             "file_url", "view_url",   
@@ -77,6 +83,12 @@ class DailyReportSerializer(serializers.ModelSerializer):
             "created_at", "updated_at",
             "report_submitted_at", "agenda_submitted_at"
         ]
+
+    def get_can_edit_report(self, obj):
+        return editable_halves(obj, localdate())[0]
+
+    def get_can_edit_agenda(self, obj):
+        return editable_halves(obj, localdate())[1]
 
     def get_user_roles(self, obj):
         if obj.user and hasattr(obj.user, "db_roles"):
