@@ -82,3 +82,57 @@ class EveryAlertPushes(TestCase):
             RemarkHistory.objects.create(lead=lead, new_remarks='call @asha', changed_by=author)
         mine = [c for c in self.send.call_args_list if c.kwargs['user_ids'] == self.user.id]
         self.assertEqual(len(mine), 1)
+
+
+class DueSummaryAndList(TestCase):
+    def due(self, count, company='FLAG'):
+        from datetime import timedelta
+        from types import SimpleNamespace
+        from django.utils import timezone
+        day = timezone.localdate() + timedelta(days=3)
+        return [SimpleNamespace(balance_amount=500, due_date=day,
+                                account=SimpleNamespace(company=company, student=SimpleNamespace(name=f's{i}')))
+                for i in range(count)], day
+
+    def run_job(self, installments):
+        from fees import tasks
+        with mock.patch.object(tasks.FeeInstallment.objects, 'filter') as found, \
+                mock.patch.object(tasks, 'has_dynamic_permission', return_value=True), mock.patch(SENDER):
+            found.return_value.select_related.return_value = installments
+            tasks.send_daily_fee_reminders()
+
+    def test_one_due_installment_keeps_todays_text(self):
+        person('asha', company='FLAG')
+        installments, day = self.due(1)
+        self.run_job(installments)
+        self.assertEqual(list(Notification.objects.values_list('message', flat=True)),
+                         [f"Reminder: Fee installment of 500 for s0 is due on {day}."])
+
+    def test_several_due_make_one_alert_per_person(self):
+        person('asha', company='FLAG')
+        person('ben', company='FLAG')
+        installments, day = self.due(5)
+        self.run_job(installments)
+        self.assertEqual(list(Notification.objects.values_list('message', flat=True)),
+                         [f"5 fee installments are due on {day}."] * 2)
+
+    def test_people_are_summarised_within_their_own_company(self):
+        person('asha', company='FLAG')
+        person('leo', company='LP')
+        flag, day = self.due(2, 'FLAG')
+        lp, _ = self.due(3, 'LP')
+        self.run_job(flag + lp)
+        got = dict(Notification.objects.values_list('user__username', 'message'))
+        self.assertEqual(got, {'asha': f"2 fee installments are due on {day}.",
+                               'leo': f"3 fee installments are due on {day}."})
+
+    def test_list_returns_newest_100_only(self):
+        from rest_framework.test import APIClient
+        user = person('asha')
+        Notification.objects.bulk_create(
+            [Notification(user=user, type='fee', message=str(i)) for i in range(101)])
+        client = APIClient()
+        client.force_authenticate(user)
+        data = client.get('/api/notifications/').data
+        self.assertEqual(len(data), 100)
+        self.assertEqual(set(data[0]), {'id', 'type', 'message', 'by', 'is_read', 'related_id', 'time'})
