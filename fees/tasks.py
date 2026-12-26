@@ -17,30 +17,26 @@ def send_daily_fee_reminders():
     ).select_related('account__student', 'account')
 
     count = 0
+    finance = {}   # company -> people who manage fees there
+    due = {}       # person -> their messages
     for installment in installments:
-        student = installment.account.student
-        amount = installment.balance_amount
         company = installment.account.company
-        
-        message = f"Reminder: Fee installment of {amount} for {student.name} is due on {installment.due_date}."
-        
-        recipients = [
-            user for user in User.objects.filter(is_active=True, company=company)
-            if has_dynamic_permission(user, 'fees:manage')
-        ]
-        
-        seen = set()
-        for user in recipients:
-            if user.id in seen: continue
-            seen.add(user.id)
-            Notification.objects.create(
-                user=user,
-                type='fee',
-                message=message,
-                by='System'
-            )
+        if company not in finance:
+            finance[company] = [
+                user for user in User.objects.filter(is_active=True, company=company)
+                if has_dynamic_permission(user, 'fees:manage')
+            ]
+        message = (f"Reminder: Fee installment of {installment.balance_amount} for "
+                   f"{installment.account.student.name} is due on {installment.due_date}.")
+        for user in finance[company]:
+            due.setdefault(user, []).append(message)
         count += 1
-            
+
+    # One alert each, so a busy day does not ring a phone once per installment.
+    for user, messages in due.items():
+        message = messages[0] if len(messages) == 1 else f"{len(messages)} fee installments are due on {target_date}."
+        Notification.objects.create(user=user, type='fee', message=message, by='System')
+
     return f"Sent reminders for {count} upcoming installments."
 
 @shared_task

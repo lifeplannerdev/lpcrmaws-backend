@@ -38,24 +38,17 @@ class AsyncPusherTask:
 trigger_pusher = AsyncPusherTask()
 
 def _save_notification_sync(user_id, type, message, by=None, related_id=None, title=None):
-    """Save notification to DB and automatically dispatch Expo Push notification to phone"""
+    """Save a notification; saving it sends the phone push (notifications/signals.py)."""
     try:
         from notifications.models import Notification
         from django.contrib.auth import get_user_model
-        from utils.expo_push import send_expo_push_notification
         User = get_user_model()
         user = User.objects.filter(id=user_id).first()
         if not user:
             return
-        Notification.objects.create(user=user, type=type, message=message, by=by, related_id=related_id)
-        
-        push_title = title or f"LP CRM · {type.capitalize()}"
-        send_expo_push_notification.delay(
-            user_ids=user_id,
-            title=push_title,
-            body=message,
-            data={"type": type, "id": related_id}
-        )
+        alert = Notification(user=user, type=type, message=message, by=by, related_id=related_id)
+        alert._push_title = title
+        alert.save()
     except Exception as e:
         print(f"[Notification] Save failed: {e}")
 
