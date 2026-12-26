@@ -1,7 +1,7 @@
 # accounts/views.py
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework import generics, filters, status
 from rest_framework.pagination import PageNumberPagination
@@ -291,6 +291,19 @@ class CanViewOrEditStaff(IsManagement):
             has_dynamic_permission(request.user, 'staff:edit_tenant')
         )
 
+class CanEditStaff(IsManagement):
+    """Staff writes: staff:edit_any OR staff:edit_tenant. Viewing rights are not enough."""
+    def has_permission(self, request, view):
+        return (
+            has_dynamic_permission(request.user, 'staff:edit_any') or
+            has_dynamic_permission(request.user, 'staff:edit_tenant')
+        )
+
+class CanWriteRoles(IsManagement):
+    """Roles are shared by every company, so changing them needs staff:edit_any. Reading is not limited here."""
+    def has_permission(self, request, view):
+        return request.method in SAFE_METHODS or has_dynamic_permission(request.user, 'staff:edit_any')
+
 class StaffDetailView(generics.RetrieveAPIView):
     queryset = User.objects.all()
     serializer_class = StaffDetailSerializer
@@ -302,7 +315,7 @@ class StaffDetailView(generics.RetrieveAPIView):
 class StaffCreateView(generics.CreateAPIView):
     queryset = User.objects.all()
     serializer_class = StaffCreateSerializer
-    permission_classes = [IsManagement]
+    permission_classes = [CanEditStaff]
 
     def create(self, request, *args, **kwargs):
         requested_company = request.data.get('company')
@@ -336,7 +349,7 @@ class StaffCreateView(generics.CreateAPIView):
 class StaffUpdateView(generics.UpdateAPIView):
     queryset = User.objects.all()
     serializer_class = StaffUpdateSerializer
-    permission_classes = [CanViewOrEditStaff]
+    permission_classes = [CanEditStaff]
     filter_backends = [CompanyFilterBackend]
 
     def update(self, request, *args, **kwargs):
@@ -496,12 +509,12 @@ class AppPermissionListView(generics.ListAPIView):
 class RoleListCreateView(generics.ListCreateAPIView):
     queryset = Role.objects.all().order_by('name')
     serializer_class = RoleSerializer
-    permission_classes = [IsManagement]
+    permission_classes = [IsManagement, CanWriteRoles]
 
 class RoleDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Role.objects.all()
     serializer_class = RoleDetailSerializer
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsSuperAdmin, CanWriteRoles]
 
 class UserProfileUpdateAPIView(APIView):
     permission_classes = [IsAuthenticated]

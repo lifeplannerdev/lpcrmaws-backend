@@ -324,6 +324,13 @@ class StaffDetailAPI(APIView):
     permission_classes = [HasStaffPermission]
     
     def get(self, request, pk):
+        # The record carries salary and personal phone: staff permissions, or the person themself.
+        if request.user.pk != pk and not any(
+            has_dynamic_permission(request.user, permission)
+            for permission in ('staff:read_any', 'staff:read_tenant', 'staff:edit_any', 'staff:edit_tenant')
+        ):
+            return Response({"error": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
+
         try:
             user = User.objects.get(pk=pk)
         except User.DoesNotExist:

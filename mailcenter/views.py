@@ -10,7 +10,8 @@ from django.db.models.functions import Coalesce
 from google_auth_oauthlib.flow import Flow
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import NotAuthenticated, PermissionDenied
+from rest_framework.exceptions import NotAuthenticated, NotFound, PermissionDenied
+from rest_framework.generics import get_object_or_404
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -107,6 +108,13 @@ def get_user_own_accounts_queryset(user):
     )
 
     return MailAccount.objects.filter(explicit_q | unassigned_same_scope_q).distinct()
+
+
+def visible_messages(user):
+    """Messages `user` may open: all for mail admins, else those in their own mailboxes or written by them."""
+    if is_mail_admin(user):
+        return EmailMessage.objects.all()
+    return EmailMessage.objects.filter(Q(account__in=get_user_own_accounts_queryset(user)) | Q(created_by=user))
 
 
 class MailPermissionMixin:
@@ -569,9 +577,12 @@ class EmailMessageViewSet(MailPermissionMixin, viewsets.ModelViewSet):
         Ideal for the Contextual Mail Thread & Compose Drawer across Tasks, Penalties, Reports, and Staff Analysis.
         """
         draft_id = request.data.get('id') or request.data.get('draft_id')
+        instance = None
         if draft_id:
             instance = EmailMessage.objects.filter(pk=draft_id, state=EmailMessage.STATE_DRAFT).first()
             if instance:
+                if not visible_messages(request.user).filter(pk=instance.pk).exists():
+                    raise NotFound("Draft not found.")
                 serializer = EmailMessageCreateUpdateSerializer(instance, data=request.data, partial=True)
             else:
                 serializer = EmailMessageCreateUpdateSerializer(data=request.data)
@@ -579,7 +590,7 @@ class EmailMessageViewSet(MailPermissionMixin, viewsets.ModelViewSet):
             serializer = EmailMessageCreateUpdateSerializer(data=request.data)
 
         serializer.is_valid(raise_exception=True)
-        account = serializer.validated_data.get('account')
+        account = serializer.validated_data.get('account', instance.account if instance else None)
         self._validate_account_access(account)
 
         context_module = (
@@ -678,13 +689,16 @@ class EmailAttachmentViewSet(MailPermissionMixin, mixins.CreateModelMixin, mixin
     queryset = EmailAttachment.objects.all()
     serializer_class = EmailAttachmentSerializer
 
+    def get_queryset(self):
+        return super().get_queryset().filter(message__in=visible_messages(self.request.user))
+
     def perform_create(self, serializer):
         message_id = self.request.data.get('message')
         if not message_id:
             raise serializers.ValidationError({"message": "Message ID is required"})
 
         try:
-            message = EmailMessage.objects.get(id=message_id)
+            message = visible_messages(self.request.user).get(id=message_id)
         except EmailMessage.DoesNotExist:
             raise serializers.ValidationError({"message": "Invalid Message ID"})
 
@@ -721,7 +735,8 @@ class EmailAttachmentViewSet(MailPermissionMixin, mixins.CreateModelMixin, mixin
             from django.http import HttpResponse
             return HttpResponse('Forbidden', status=403)
 
-        attachment = self.get_object()
+        attachment = get_object_or_404(
+            EmailAttachment, pk=pk, message__in=visible_messages(user))
 
         from django.http import HttpResponse, HttpResponseRedirect
         if attachment.gmail_attachment_id and not attachment.file:

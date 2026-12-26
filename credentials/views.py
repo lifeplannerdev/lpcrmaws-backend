@@ -1,4 +1,4 @@
-from rest_framework import viewsets, status, permissions
+from rest_framework import mixins, viewsets, status, permissions
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from django.db.models import Q
@@ -126,7 +126,9 @@ class CredentialViewSet(viewsets.ModelViewSet):
         serializer = CredentialUpdateRequestSerializer(req)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
-class CredentialUpdateRequestViewSet(viewsets.ModelViewSet):
+class CredentialUpdateRequestViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
+    # No create or update here: requests are made through credentials/{id}/propose_update/, which checks
+    # access, and must stay tied to that credential because approving overwrites its password.
     serializer_class = CredentialUpdateRequestSerializer
     permission_classes = [permissions.IsAuthenticated]
 
