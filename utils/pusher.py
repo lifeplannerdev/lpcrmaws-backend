@@ -166,7 +166,6 @@ def notify_task_submitted_for_approval(task, submitted_by, notes=""):
 
     md_users = User.objects.filter(
         Q(db_roles__name__in=['MANAGING_DIRECTOR', 'managing_director', 'MD', 'Managing Director']) |
-        Q(role__iexact='MANAGING_DIRECTOR') |
         Q(is_superuser=True)
     ).values_list('id', flat=True)
     for u_id in md_users:
