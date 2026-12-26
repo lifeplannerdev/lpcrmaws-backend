@@ -992,6 +992,9 @@ class ProcessingStudentDocumentListCreateAPIView(APIView):
         can_read_any = _has_perm(request.user, 'processing_students:read_any')
         can_read_own = _has_perm(request.user, 'processing_students:read_own')
         
+        if not (can_read_any or can_read_own):
+            return Response({"detail": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
+
         student = get_object_or_404(ProcessingStudent, pk=pk)
         if not can_read_any and can_read_own and student.assigned_to != request.user:
             return Response({"detail": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
