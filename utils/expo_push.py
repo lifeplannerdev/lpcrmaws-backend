@@ -20,6 +20,7 @@ def _send_expo_push_sync(user_ids: Union[int, List[int]], title: str, body: str,
         device_tokens = list(
             DevicePushToken.objects.filter(
                 user_id__in=user_ids, 
+                user__is_active=True,
                 is_active=True
             ).values_list('token', flat=True)
         )

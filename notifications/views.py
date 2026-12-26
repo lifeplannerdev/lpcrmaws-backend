@@ -9,7 +9,7 @@ class NotificationListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        notifs = Notification.objects.filter(user=request.user)
+        notifs = Notification.objects.filter(user=request.user)[:100]
         
         from reports.models import DailyReport
         from django.db.models import Q
