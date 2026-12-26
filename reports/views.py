@@ -1,13 +1,14 @@
 from rest_framework import generics
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from django.utils.timezone import now
+from django.utils.timezone import localdate, now
 from rest_framework.permissions import IsAuthenticated
 from .models import DailyReport, DailyReportAttachment, ReportTimingSettings
 from .serializers import DailyReportSerializer, ReportTimingSettingsSerializer
+from .rules import CLOSED_MESSAGE, FILL_MESSAGE, differs, editable_halves, has_evening, is_lead_user
 from .permissions import REPORT_REVIEWERS, IsReportReviewer, IsReportOwner, IsReportSettingsManager
 from rest_framework.pagination import PageNumberPagination
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from django.shortcuts import get_object_or_404
 from accounts.permissions import has_dynamic_permission
 from django.http import JsonResponse, StreamingHttpResponse, HttpResponse
@@ -33,36 +34,24 @@ class DailyReportCreateView(generics.CreateAPIView):
     def perform_create(self, serializer):
         data = serializer.validated_data
         
-        # Determine timestamps
-        report_submitted_at = now() if data.get('report_text') else None
-        agenda_submitted_at = now() if data.get('next_day_agenda') else None
-        
-        # Auto-carryover logic
         user = self.request.user
-        report_date = data.get('report_date', now().date())
-        
-        # If no agenda provided in request, check previous working day's report
-        agenda_heading = data.get('agenda_heading')
-        next_day_agenda = data.get('next_day_agenda')
-        
-        if not next_day_agenda:
-            prev_report = DailyReport.objects.filter(
-                user=user, 
-                report_date__lt=report_date
-            ).order_by('-report_date', '-created_at').first()
-            if prev_report and prev_report.next_day_agenda:
-                agenda_heading = prev_report.agenda_heading
-                next_day_agenda = prev_report.next_day_agenda
-                agenda_submitted_at = prev_report.agenda_submitted_at
+        report_date = data.get('report_date') or localdate()
+        written = has_evening(data.get('report_text'))
+        if is_lead_user(user) and not written:
+            raise ValidationError({"detail": FILL_MESSAGE})
 
+        # A second report for a past day would get round its closing.
+        if report_date < localdate() and DailyReport.objects.filter(user=user, report_date=report_date).exists():
+            raise ValidationError({"detail": CLOSED_MESSAGE})
+
+        # An agenda left out stays empty: yesterday's is read from yesterday's report.
         report = serializer.save(
             user=user,
             status="pending",
             company=user.company,
-            report_submitted_at=report_submitted_at,
-            agenda_submitted_at=agenda_submitted_at,
-            agenda_heading=agenda_heading,
-            next_day_agenda=next_day_agenda
+            report_date=report_date,
+            report_submitted_at=now() if written else None,
+            agenda_submitted_at=now() if data.get('next_day_agenda') else None,
         )
 
         # Notify reviewers
@@ -157,16 +146,28 @@ class MyDailyReportUpdateView(generics.UpdateAPIView):
     def perform_update(self, serializer):
         report = self.get_object()
         
-        if report.status == "approved" or (report.status != "pending" and report.agenda_status != "rejected" and report.report_status != "rejected"):
+        # Judged on the report as it was before this edit.
+        report_open, agenda_open = editable_halves(report, localdate())
+        if not (report_open or agenda_open):
             raise PermissionDenied(
-                "Approved reports cannot be edited."
+                "Approved reports cannot be edited." if report.status == "approved" else CLOSED_MESSAGE
             )
-        
-        # Determine timestamps based on previous state
+
         data = serializer.validated_data
-        
+        data.pop('report_date', None)  # a report cannot be moved to a day that is still open
+        for is_open, fields in ((report_open, ('report_text', 'report_heading')),
+                                (agenda_open, ('next_day_agenda', 'agenda_heading'))):
+            if is_open:
+                continue
+            for field in fields:
+                if field in data and differs(data.pop(field), getattr(report, field)):
+                    raise PermissionDenied(CLOSED_MESSAGE)
+
+        if report_open and is_lead_user(report.user) and not has_evening(data.get('report_text', report.report_text)):
+            raise ValidationError({"detail": FILL_MESSAGE})
+
         report_submitted_at = report.report_submitted_at
-        if data.get('report_text') and not report.report_submitted_at:
+        if has_evening(data.get('report_text')) and not report.report_submitted_at:
             report_submitted_at = now()
             
         agenda_submitted_at = report.agenda_submitted_at

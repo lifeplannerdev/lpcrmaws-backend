@@ -4,6 +4,8 @@ from django.utils import timezone
 import urllib.parse
 from datetime import time
 
+from .rules import report_counts
+
 
 User = get_user_model()
 
@@ -120,7 +122,7 @@ class DailyReport(models.Model):
         score = 0
         if self.next_day_agenda:
             score += 50
-        if self.report_text:
+        if report_counts(self):
             score += 50
         return score
 
